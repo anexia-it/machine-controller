@@ -28,12 +28,12 @@ import (
 )
 
 // getSDKClient creates a new go-anxsdk client. It is a variable so tests can
-// point the provider at an httptest server; production code never reassigns it.
+// point the provider at a fake client; production code never reassigns it.
 var getSDKClient = newSDKClient
 
 // newSDKClient creates a new go-anxsdk client, reading the API token from the ANEXIA_TOKEN
 // env var and reusing the same timeout/log-prefix behavior as the legacy client construction.
-func newSDKClient(machineName *string) *anxsdk.Client {
+func newSDKClient(machineName *string) anxsdk.ClientAPI {
 	logPrefix := "[Anexia API]"
 	if machineName != nil {
 		logPrefix = fmt.Sprintf("[Anexia API for Machine %q]", *machineName)

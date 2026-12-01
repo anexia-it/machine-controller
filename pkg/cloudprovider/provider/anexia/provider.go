@@ -24,8 +24,10 @@ import (
 	"fmt"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/anexia/go-anxsdk"
+	"github.com/anexia/go-anxsdk/paging"
 	anxsdkcommon "github.com/anexia/go-anxsdk/v1/common"
 	"github.com/anexia/go-anxsdk/v1/vsphere"
 	"go.uber.org/zap"
@@ -41,36 +43,40 @@ import (
 	anxtypes "k8c.io/machine-controller/sdk/cloudprovider/anexia"
 	"k8c.io/machine-controller/sdk/providerconfig"
 
-	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	k8stypes "k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/wait"
 )
 
 const (
-	ProvisioningType = "Provisioning"
-	ProvisionedType  = "Provisioned"
-
 	invalidCredentialsMessage = "Request was rejected due to invalid credentials"
 
 	// defaultCPUPerformanceType matches go-anxsdk NewDefinition default, used
 	// when no cpuPerformanceType is configured.
 	defaultCPUPerformanceType = vsphere.CPUPerformanceTypePerformance
+
+	// defaultDiskType is the default disk performance type
+	// when no diskPerformanceType is configured.
+	defaultDiskType = vsphere.DiskTypeENT6
 )
 
-type provider struct {
-	configVarResolver providerconfig.ConfigVarResolver
-}
+// provisioningPollInterval/pollTimeout are used when waiting for VM provisioning and
+// deprovisioning tasks to finish. The timeout is large on purpose: an
+// exceeded timeout surfaces as a transient error and the machine-controller
+// simply retries the whole operation.
+//
+// provisioningPollInterval is a variable so tests can speed up polling.
+var (
+	provisioningPollInterval = 10 * time.Second
+	provisioningPollTimeout  = 15 * time.Minute
+)
+
+type provider struct{}
 
 func (p *provider) Create(ctx context.Context, log *zap.SugaredLogger, machine *clusterv1alpha1.Machine, data *cloudprovidertypes.ProviderData, userdata string) (instance instance.Instance, retErr error) {
-	status, err := getProviderStatus(log, machine)
-	if err != nil {
-		return nil, err
-	}
+	status := getProviderStatus(log, machine)
 	log.Debugw("Machine status", "status", status)
-
-	// ensure conditions are present on machine
-	ensureConditions(&status)
 
 	config, providerCfg, err := p.getConfig(ctx, log, machine.Spec.ProviderSpec)
 	if err != nil {
@@ -88,145 +94,197 @@ func (p *provider) Create(ctx context.Context, log *zap.SugaredLogger, machine *
 
 	sdkClient := getSDKClient(&machine.Name)
 
+	// A VM with this hostname may already exist (e.g. an interrupted previous
+	// provisioning attempt left it behind) - adopt it instead of provisioning a
+	// duplicate. The engine reserves the hostname before the VM is searchable,
+	// so this only catches VMs that are already visible.
+	results, err := sdkClient.V1().VSphere().Search().ByName(ctx, paging.DefaultParams(), vsphere.SearchByNameParams{Name: "%-" + machine.Name})
+	if err != nil {
+		return nil, wrapAnexiaError(err, "failed to search for VM by name")
+	}
+	if len(results.Data) > 0 {
+		// adopt the existing VM (get() also writes the found InstanceID back)
+		return p.get(ctx, log, machine, data)
+	}
+
 	// make sure status is reflected in Machine Object
 	defer func() {
 		// if error occurs during updating the machine object don't override the original error
 		retErr = errors.Join(retErr, updateMachineStatus(machine, status, data.Update))
 	}()
 
-	// provision machine
-	err = provisionVM(ctx, reconcileCtx, log, sdkClient)
+	// provision the VM and wait until it is fully provisioned
+	instanceID, err := provisionVM(ctx, reconcileCtx, log, sdkClient)
 	if err != nil {
 		return nil, wrapAnexiaError(err, "failed waiting for vm provisioning")
 	}
-	return p.Get(ctx, log, machine, data)
+
+	// first tag the machine, then assign
+	// A tagging failure is non-fatal: the VM is already provisioned and the
+	// machine can join the cluster. In the previous state-machine design this
+	// was retried by Get(); here Create() is not re-invoked once the VM exists,
+	// so a transient failure would otherwise be silently swallowed anyway.
+	if err := p.tagMachineInEngine(ctx, sdkClient, instanceID, machine, data.Client); err != nil {
+		log.Warnw("failed to tag VM in engine, continuing", "machine", machine.Name, "instanceID", instanceID, "error", err)
+	}
+
+	status.InstanceID = instanceID
+	status.ProvisioningID = ""
+	now := metav1.Now()
+	status.ProvisioningDone = &now
+
+	log.Infow("VM provisioned successfully", "machine", machine.Name, "instanceID", instanceID)
+
+	info, err := sdkClient.V1().VSphere().Info().Get(ctx, instanceID)
+	if err != nil {
+		return nil, wrapAnexiaError(err, "failed getting machine info")
+	}
+
+	return &anexiaInstance{info: info}, nil
 }
 
-func provisionVM(ctx context.Context, reconcileContext reconcileContext, log *zap.SugaredLogger, sdkClient *anxsdk.Client) error {
-	ctx, cancel := context.WithTimeout(ctx, anxtypes.CreateRequestTimeout)
-	defer cancel()
-
+// provisionVM reserves the required IPs, sends the provisioning request and
+// blocks until the engine reports the VM as fully provisioned. It returns the
+// identifier of the newly created VM.
+func provisionVM(ctx context.Context, reconcileContext reconcileContext, log *zap.SugaredLogger, sdkClient anxsdk.ClientAPI) (string, error) {
 	status := reconcileContext.Status
-	if status.ProvisioningID == "" {
-		log.Info("Machine does not contain a provisioningID. Starting to provision")
 
-		config := reconcileContext.Config
-		networkInterfaces, err := networkInterfacesForProvisioning(ctx, reconcileContext, log, sdkClient.V1().Ipam().Addresses())
-		if err != nil {
-			return fmt.Errorf("error generating network config for machine: %w", err)
-		}
+	log.Info("Starting to provision VM")
 
-		request := vsphere.ProvisioningRequest{
-			Hostname:           reconcileContext.Machine.Name,
-			MemoryMB:           new(config.Memory),
-			CPUs:               new(config.CPUs),
-			DiskGB:             new(config.DiskSize),
-			DiskType:           new(vsphere.DiskType(config.DiskPerformanceType)),
-			CPUPerformanceType: new(defaultCPUPerformanceType),
-			Network:            networkInterfaces,
-		}
+	config := reconcileContext.Config
+	networkInterfaces, err := networkInterfacesForProvisioning(ctx, reconcileContext, log, sdkClient.V1().Ipam().Addresses())
+	if err != nil {
+		return "", fmt.Errorf("error generating network config for machine: %w", err)
+	}
 
-		if config.CPUPerformanceType != "" {
-			request.CPUPerformanceType = new(vsphere.CPUPerformanceType(config.CPUPerformanceType))
-		}
+	request := vsphere.ProvisioningRequest{
+		Hostname:           reconcileContext.Machine.Name,
+		MemoryMB:           new(config.Memory),
+		CPUs:               new(config.CPUs),
+		DiskGB:             new(config.DiskSize),
+		DiskType:           new(defaultDiskType),
+		CPUPerformanceType: new(defaultCPUPerformanceType),
+		Network:            networkInterfaces,
+	}
 
-		if config.AvailabilityZone != "" {
-			request.AvailabilityZone = new(config.AvailabilityZone)
-		}
+	if config.CPUPerformanceType != "" {
+		request.CPUPerformanceType = new(vsphere.CPUPerformanceType(config.CPUPerformanceType))
+	}
 
-		for _, disk := range config.Disks {
-			request.AdditionalDisks = append(request.AdditionalDisks, vsphere.ProvisioningRequestAdditionalDisk{
-				GB:   disk.Size,
-				Type: disk.PerformanceType,
-			})
-		}
+	if config.DiskPerformanceType != "" {
+		request.DiskType = new(vsphere.DiskType(config.DiskPerformanceType))
+	}
 
-		request.Script = new(base64.StdEncoding.EncodeToString([]byte(reconcileContext.UserData)))
+	if config.AvailabilityZone != "" {
+		request.AvailabilityZone = new(config.AvailabilityZone)
+	}
 
-		providerCfg := reconcileContext.ProviderConfig
-		if providerCfg.Network != nil {
-			for index, dnsServer := range providerCfg.Network.DNS.Servers {
-				switch index {
-				case 0:
-					request.DNS1 = new(dnsServer)
-				case 1:
-					request.DNS2 = new(dnsServer)
-				case 2:
-					request.DNS3 = new(dnsServer)
-				case 3:
-					request.DNS4 = new(dnsServer)
-				}
-			}
-		}
-
-		if len(config.SSHPublicKeys) > 0 {
-			// use provided SSH public key(s) if specified
-			request.SSH = new(strings.Join(config.SSHPublicKeys, "\n"))
-		} else {
-			// We generate a fresh SSH key but will never actually use it - we just want a valid public key to disable password authentication for our fresh VM.
-			sshKey, err := ssh.NewKey()
-			if err != nil {
-				return newError(common.CreateMachineError, "failed to generate ssh key: %v", err)
-			}
-			request.SSH = new(sshKey.PublicKey)
-		}
-
-		provisionResponse, provisionErr := sdkClient.V1().VSphere().Provisioning().ProvisionTemplate(ctx, config.LocationID, config.TemplateID, request)
-		if provisionErr != nil {
-			meta.SetStatusCondition(&status.Conditions, metav1.Condition{
-				Type:    ProvisionedType,
-				Status:  metav1.ConditionFalse,
-				Reason:  "ProvisioningError",
-				Message: fmt.Sprintf("instance provisioning failed: %v", provisionErr.Error()),
-			})
-			// errors.Join (not kerrors.NewAggregate) so that errors.As still
-			// finds the TerminalError - aggregate implements Is but not As.
-			return errors.Join(
-				newError(common.CreateMachineError, "instance provisioning failed: %v", provisionErr),
-				updateMachineStatus(reconcileContext.Machine, *status, reconcileContext.ProviderData.Update),
-			)
-		}
-
-		meta.SetStatusCondition(&status.Conditions, metav1.Condition{
-			Type:    ProvisionedType,
-			Status:  metav1.ConditionFalse,
-			Reason:  ProvisioningType,
-			Message: "Provisioning request was sent",
+	for _, disk := range config.Disks {
+		request.AdditionalDisks = append(request.AdditionalDisks, vsphere.ProvisioningRequestAdditionalDisk{
+			GB:   disk.Size,
+			Type: disk.PerformanceType,
 		})
+	}
 
-		// we successfully sent a VM provisioning request to the API, we consider the IP as 'Bound' now
-		networkStatusMarkIPsBound(status)
+	request.Script = new(base64.StdEncoding.EncodeToString([]byte(reconcileContext.UserData)))
 
-		status.ProvisioningID = provisionResponse.TaskIdentifier
-		err = updateMachineStatus(reconcileContext.Machine, *status, reconcileContext.ProviderData.Update)
-		if err != nil {
-			return err
+	providerCfg := reconcileContext.ProviderConfig
+	if providerCfg.Network != nil {
+		for index, dnsServer := range providerCfg.Network.DNS.Servers {
+			switch index {
+			case 0:
+				request.DNS1 = new(dnsServer)
+			case 1:
+				request.DNS2 = new(dnsServer)
+			case 2:
+				request.DNS3 = new(dnsServer)
+			case 3:
+				request.DNS4 = new(dnsServer)
+			}
 		}
 	}
 
-	// We do not wait for the provisioning task to finish here - Get() polls the
-	// task and flips this condition to True once the API reports success.
-	log.Infow("Provisioning request accepted, waiting for completion", "provisioningID", status.ProvisioningID)
+	if len(config.SSHPublicKeys) > 0 {
+		// use provided SSH public key(s) if specified
+		request.SSH = new(strings.Join(config.SSHPublicKeys, "\n"))
+	} else {
+		// We generate a fresh SSH key but will never actually use it - we just want a valid public key to disable password authentication for our fresh VM.
+		sshKey, err := ssh.NewKey()
+		if err != nil {
+			return "", newError(common.CreateMachineError, "failed to generate ssh key: %v", err)
+		}
+		request.SSH = new(sshKey.PublicKey)
+	}
 
-	meta.SetStatusCondition(&status.Conditions, metav1.Condition{
-		Type:    ProvisionedType,
-		Status:  metav1.ConditionFalse,
-		Reason:  ProvisioningType,
-		Message: "Provisioning request accepted, waiting for completion",
-	})
+	provisionResponse, provisionErr := sdkClient.V1().VSphere().Provisioning().ProvisionTemplate(ctx, config.LocationID, config.TemplateID, request)
+	if provisionErr != nil {
+		// errors.Join (not kerrors.NewAggregate) so that errors.As still
+		// finds the TerminalError - aggregate implements Is but not As.
+		return "", errors.Join(
+			newError(common.CreateMachineError, "instance provisioning failed: %v", provisionErr),
+			updateMachineStatus(reconcileContext.Machine, *status, reconcileContext.ProviderData.Update),
+		)
+	}
 
-	return updateMachineStatus(reconcileContext.Machine, *status, reconcileContext.ProviderData.Update)
+	status.ProvisioningID = provisionResponse.TaskIdentifier
+	now := metav1.Now()
+	status.ProvisioningStart = &now
+
+	// persist the reserved IPs and the provisioning task before blocking on it,
+	// so a controller restart can still find the VM by name
+	if err := updateMachineStatus(reconcileContext.Machine, *status, reconcileContext.ProviderData.Update); err != nil {
+		return "", err
+	}
+
+	log.Infow("Provisioning request accepted, waiting for completion", "machine", reconcileContext.Machine.Name, "provisioningID", provisionResponse.TaskIdentifier)
+
+	return waitForProvisioning(ctx, log, sdkClient, provisionResponse.TaskIdentifier)
 }
 
-func ensureConditions(status *anxtypes.ProviderStatus) {
-	conditions := [...]metav1.Condition{
-		{Type: ProvisionedType, Message: "", Status: metav1.ConditionUnknown, Reason: "Initialising"},
-	}
-	for _, condition := range conditions {
-		if meta.FindStatusCondition(status.Conditions, condition.Type) == nil {
-			meta.SetStatusCondition(&status.Conditions, condition)
+// waitForProvisioning blocks until the provisioning task with the given
+// identifier reports Success. Failed/Cancelled tasks return a transient error
+// so the machine-controller can provision a fresh VM. On success the identifier
+// of the created VM is returned.
+func waitForProvisioning(ctx context.Context, log *zap.SugaredLogger, sdkClient anxsdk.ClientAPI, taskIdentifier string) (string, error) {
+	provisioningAPI := sdkClient.V1().VSphere().Provisioning()
+
+	var instanceID string
+	err := wait.PollUntilContextTimeout(ctx, provisioningPollInterval, provisioningPollTimeout, false, func(ctx context.Context) (bool, error) {
+		progress, err := provisioningAPI.GetProvisioningProgress(ctx, taskIdentifier)
+		if err != nil {
+			// transient API hiccup while polling - keep waiting
+			log.Infow("failed to fetch provisioning progress, retrying", "provisioningID", taskIdentifier, "error", err)
+			return false, nil
 		}
+
+		switch progress.Status {
+		// First, check whether the request is successful. We have to do this ahead of the error checking,
+		// because the errors field does not seem to get cleared if the same provisioning task was successful
+		// in the next run.
+		//
+		// See also: VSD-1473
+		case vsphere.ProvisioningStatusSuccess:
+			instanceID = progress.VMIdentifier
+			return true, nil
+		case vsphere.ProvisioningStatusInProgress:
+			return false, nil
+		case vsphere.ProvisioningStatusFailed:
+			return false, fmt.Errorf("vm provisioning had errors: %s", strings.Join(progress.Errors, ","))
+		case vsphere.ProvisioningStatusCancelled:
+			return false, fmt.Errorf("vm provisioning was cancelled: %s", strings.Join(progress.Errors, ","))
+		default:
+			// treat anything unknown (e.g. queued) as still in progress - in a
+			// blocking Create an immediate error would just be retried into a
+			// duplicate VM, so keep waiting until the timeout instead
+			log.Warnw("unexpected provisioning status, keeping waiting", "provisioningID", taskIdentifier, "status", progress.Status)
+			return false, nil
+		}
+	})
+	if err != nil {
+		return "", fmt.Errorf("vm provisioning timed out: %w", err)
 	}
+
+	return instanceID, nil
 }
 
 func (p *provider) getConfig(ctx context.Context, log *zap.SugaredLogger, provSpec clusterv1alpha1.ProviderSpec) (*resolvedConfig, *providerconfig.Config, error) {
@@ -244,7 +302,7 @@ func (p *provider) getConfig(ctx context.Context, log *zap.SugaredLogger, provSp
 		return nil, nil, fmt.Errorf("error parsing provider config: %w", err)
 	}
 
-	resolvedConfig, err := p.resolveConfig(ctx, log, *rawConfig)
+	resolvedConfig, err := resolveConfig(ctx, log, *rawConfig)
 	if err != nil {
 		return nil, nil, fmt.Errorf("error resolving config: %w", err)
 	}
@@ -255,8 +313,8 @@ func (p *provider) getConfig(ctx context.Context, log *zap.SugaredLogger, provSp
 }
 
 // New returns an Anexia provider.
-func New(configVarResolver providerconfig.ConfigVarResolver) cloudprovidertypes.Provider {
-	return &provider{configVarResolver: configVarResolver}
+func New(_ providerconfig.ConfigVarResolver) cloudprovidertypes.Provider {
+	return &provider{}
 }
 
 // AddDefaults adds omitted optional values to the given MachineSpec.
@@ -276,16 +334,20 @@ func (p *provider) Validate(ctx context.Context, log *zap.SugaredLogger, machine
 		errs = append(errs, errors.New("cpu count is missing"))
 	}
 
-	if _, parseErr := vsphere.ParseCPUPerformanceType(config.CPUPerformanceType); parseErr != nil {
-		errs = append(errs, fmt.Errorf("cpu performance type is invalid: %w", parseErr))
+	if config.CPUPerformanceType != "" {
+		if _, parseErr := vsphere.ParseCPUPerformanceType(config.CPUPerformanceType); parseErr != nil {
+			errs = append(errs, fmt.Errorf("cpu performance type is invalid: %w", parseErr))
+		}
 	}
 
 	if config.DiskSize == 0 {
 		errs = append(errs, errors.New("disk size is missing"))
 	}
 
-	if _, parseErr := vsphere.ParseDiskType(config.DiskPerformanceType); parseErr != nil {
-		errs = append(errs, fmt.Errorf("disk performance type is invalid: %w", parseErr))
+	if config.DiskPerformanceType != "" {
+		if _, parseErr := vsphere.ParseDiskType(config.DiskPerformanceType); parseErr != nil {
+			errs = append(errs, fmt.Errorf("disk performance type is invalid: %w", parseErr))
+		}
 	}
 
 	for i, disk := range config.Disks {
@@ -331,119 +393,65 @@ func (p *provider) Validate(ctx context.Context, log *zap.SugaredLogger, machine
 	return nil
 }
 
-func (p *provider) Get(ctx context.Context, log *zap.SugaredLogger, machine *clusterv1alpha1.Machine, pd *cloudprovidertypes.ProviderData) (instance.Instance, error) {
-	sdkClient := getSDKClient(&machine.Name)
-
-	status, err := getProviderStatus(log, machine)
-	if err != nil {
-		return nil, err
-	}
-
-	if status.InstanceID == "" && status.ProvisioningID == "" {
-		return nil, cloudprovidererrors.ErrInstanceNotFound
-	}
-
-	if status.DeprovisioningID != "" {
-		// info endpoint no longer available for vm -> stop here
-		return &anexiaInstance{isDeleting: true}, nil
-	}
-
-	// possible out-of-band delete of the worker node in the anexia engine
-	// CCM deletes the node but here the InstanceID stays
-	if status.InstanceID == "" || status.ProvisioningID != "" {
-		provisioning, err := sdkClient.V1().VSphere().Provisioning().GetProvisioningProgress(ctx, status.ProvisioningID)
-		if err != nil {
-			return nil, wrapAnexiaError(err, "failed to get provisioning progress")
-		}
-
-		switch provisioning.Status {
-		// First, check whether the request is successful. We have to do this ahead of the error checking,
-		// because the errors field does not seem to get cleared if the same provisioning task was successful
-		// in the next run.
-		//
-		// See also: VSD-1473
-		case vsphere.ProvisioningStatusSuccess:
-			// first tag the machine, then assign
-			tagErr := p.tagMachineInEngine(ctx, sdkClient, provisioning, machine, pd.Client)
-			if tagErr != nil {
-				return nil, tagErr
-			}
-
-			status.InstanceID = provisioning.VMIdentifier
-
-			// clear ProvisioningID after successfully provisioned
-			// if an out-of-band delete happens the ProvisioningID has to be empty in order to create a new machine inside Create() instead of waiting endlessly
-			status.ProvisioningID = ""
-			meta.SetStatusCondition(&status.Conditions, metav1.Condition{
-				Type:    ProvisionedType,
-				Status:  metav1.ConditionTrue,
-				Reason:  "Provisioned",
-				Message: "Machine has been successfully provisioned",
-			})
-			if err := updateMachineStatus(machine, status, pd.Update); err != nil {
-				return nil, fmt.Errorf("failed updating machine status: %w", err)
-			}
-		case vsphere.ProvisioningStatusFailed:
-			// The provisioning task is done and failed. Clear the
-			// ProvisioningID so the Machine is not wedged polling a dead task:
-			// the next Get() will report the instance as not found and the
-			// controller will provision a new VM.
-			status.ProvisioningID = ""
-			meta.SetStatusCondition(&status.Conditions, metav1.Condition{
-				Type:    ProvisionedType,
-				Status:  metav1.ConditionFalse,
-				Reason:  "ProvisioningError",
-				Message: fmt.Sprintf("vm provisioning had errors: %s", strings.Join(provisioning.Errors, ",")),
-			})
-			if err := updateMachineStatus(machine, status, pd.Update); err != nil {
-				return nil, fmt.Errorf("failed updating machine status: %w", err)
-			}
-			return nil, fmt.Errorf("vm provisioning had errors: %s", strings.Join(provisioning.Errors, ","))
-		case vsphere.ProvisioningStatusCancelled:
-			status.ProvisioningID = ""
-			meta.SetStatusCondition(&status.Conditions, metav1.Condition{
-				Type:    ProvisionedType,
-				Status:  metav1.ConditionFalse,
-				Reason:  "ProvisioningError",
-				Message: fmt.Sprintf("vm provisioning was cancelled: %s", strings.Join(provisioning.Errors, ",")),
-			})
-			if err := updateMachineStatus(machine, status, pd.Update); err != nil {
-				return nil, fmt.Errorf("failed updating machine status: %w", err)
-			}
-			return nil, fmt.Errorf("vm provisioning was cancelled: %s", strings.Join(provisioning.Errors, ","))
-		case vsphere.ProvisioningStatusInProgress:
-			return &anexiaInstance{isCreating: true}, nil
-		default:
-			return nil, fmt.Errorf("unexpected provisioning status %q for task %q", provisioning.Status, status.ProvisioningID)
-		}
-	}
-
-	instance := anexiaInstance{}
-	instance.reservedAddresses = networkReservedAddresses(&status)
-
-	timeoutCtx, cancel := context.WithTimeout(ctx, anxtypes.GetRequestTimeout)
-	defer cancel()
-
-	info, err := sdkClient.V1().VSphere().Info().Get(timeoutCtx, status.InstanceID)
-	if err != nil {
-		return nil, wrapAnexiaError(err, "failed getting machine info")
-	}
-	instance.info = info
-
-	return &instance, nil
+// Get returns the instance belonging to the given machine.
+func (p *provider) Get(ctx context.Context, log *zap.SugaredLogger, machine *clusterv1alpha1.Machine, data *cloudprovidertypes.ProviderData) (instance.Instance, error) {
+	return p.get(ctx, log, machine, data)
 }
 
-func (p *provider) tagMachineInEngine(ctx context.Context, sdkClient *anxsdk.Client, provisioning vsphere.ProvisioningProgress, machine *clusterv1alpha1.Machine, kubeClient ctrlruntimeclient.Client) error {
+// get looks up the instance belonging to the given machine. It prefers the
+// instance ID stored in the machine status and falls back to searching the
+// engine by the machine name (the engine can always find a VM by its name,
+// which covers machines that are still provisioning). When the VM is found by
+// name the instance ID is persisted back into the status so later lookups can
+// use it directly.
+func (p *provider) get(ctx context.Context, log *zap.SugaredLogger, machine *clusterv1alpha1.Machine, data *cloudprovidertypes.ProviderData) (*anexiaInstance, error) {
+	sdkClient := getSDKClient(&machine.Name)
+
+	status := getProviderStatus(log, machine)
+
+	identifier := status.InstanceID
+	if identifier == "" {
+		results, err := sdkClient.V1().VSphere().Search().ByName(ctx, paging.DefaultParams(), vsphere.SearchByNameParams{Name: "%-" + machine.Name})
+		if err != nil {
+			return nil, wrapAnexiaError(err, "failed to search for VM by name")
+		}
+		if len(results.Data) == 0 {
+			return nil, cloudprovidererrors.ErrInstanceNotFound
+		}
+		if len(results.Data) > 1 {
+			return nil, fmt.Errorf("found %d VMs matching name %q, expected exactly one", len(results.Data), machine.Name)
+		}
+		identifier = results.Data[0].Identifier
+
+		// persist the found instance ID so later lookups do not have to search again
+		status.InstanceID = identifier
+		if err := updateMachineStatus(machine, status, data.Update); err != nil {
+			log.Errorw("failed to persist instance ID in status", "machine", machine.Name, "instanceID", identifier, "error", err)
+		}
+	}
+
+	info, err := sdkClient.V1().VSphere().Info().Get(ctx, identifier)
+	if err != nil {
+		if anxsdkcommon.IsNotFoundError(err) {
+			return nil, cloudprovidererrors.ErrInstanceNotFound
+		}
+		return nil, wrapAnexiaError(err, "failed getting machine info")
+	}
+
+	return &anexiaInstance{info: info}, nil
+}
+
+func (p *provider) tagMachineInEngine(ctx context.Context, sdkClient anxsdk.ClientAPI, instanceID string, machine *clusterv1alpha1.Machine, kubeClient ctrlruntimeclient.Client) error {
 	const (
 		akeNodepoolLabelKey      = "ake-nodepool"
 		nodepoolEngineIDLabelKey = "ake.k8s.anx.io/nodepool-engine-id"
 	)
 
-	err := sdkClient.V1().Core().Resources().AssignTag(ctx, provisioning.VMIdentifier, "k8s")
+	err := sdkClient.V1().Core().Resources().AssignTag(ctx, instanceID, "k8s")
 	if err != nil && !anxsdkcommon.IsErrorWithStatusCode(err, http.StatusUnprocessableEntity) {
 		return fmt.Errorf("failed to tag VM in engine: %w", err)
 	}
-	err = sdkClient.V1().Core().Resources().AssignTag(ctx, provisioning.VMIdentifier, "k8s-worker")
+	err = sdkClient.V1().Core().Resources().AssignTag(ctx, instanceID, "k8s-worker")
 	if err != nil && !anxsdkcommon.IsErrorWithStatusCode(err, http.StatusUnprocessableEntity) {
 		return fmt.Errorf("failed to tag VM in engine: %w", err)
 	}
@@ -469,7 +477,7 @@ func (p *provider) tagMachineInEngine(ctx context.Context, sdkClient *anxsdk.Cli
 
 	if found {
 		// tag the vm with the found
-		err = sdkClient.V1().Core().Resources().AssignTag(ctx, provisioning.VMIdentifier, "k8s-nodepool:"+npID)
+		err = sdkClient.V1().Core().Resources().AssignTag(ctx, instanceID, "k8s-nodepool:"+npID)
 		if err != nil && !anxsdkcommon.IsErrorWithStatusCode(err, http.StatusUnprocessableEntity) {
 			return fmt.Errorf("failed to tag VM in engine: %w", err)
 		}
@@ -478,22 +486,18 @@ func (p *provider) tagMachineInEngine(ctx context.Context, sdkClient *anxsdk.Cli
 	return nil
 }
 
+// Cleanup deprovisions the VM and waits until it is gone from the engine.
 func (p *provider) Cleanup(ctx context.Context, log *zap.SugaredLogger, machine *clusterv1alpha1.Machine, data *cloudprovidertypes.ProviderData) (isDeleted bool, retErr error) {
-	if inst, err := p.Get(ctx, log, machine, data); err != nil {
+	// There is no VM in the engine (anymore) -> nothing left to do.
+	inst, err := p.get(ctx, log, machine, data)
+	if err != nil {
 		if cloudprovidererrors.IsNotFound(err) {
 			return true, nil
 		}
-
-		return false, err
-	} else if inst.Status() == instance.StatusCreating {
-		log.Error("Failed to cleanup machine: instance is still creating")
-		return false, nil
-	}
-
-	status, err := getProviderStatus(log, machine)
-	if err != nil {
 		return false, err
 	}
+
+	status := getProviderStatus(log, machine)
 
 	// make sure status is reflected in Machine Object
 	defer func() {
@@ -501,56 +505,67 @@ func (p *provider) Cleanup(ctx context.Context, log *zap.SugaredLogger, machine 
 		retErr = errors.Join(retErr, updateMachineStatus(machine, status, data.Update))
 	}()
 
-	ensureConditions(&status)
-
-	provisioningClient := getSDKClient(&machine.Name).V1().VSphere().Provisioning()
+	now := metav1.Now()
+	status.DeprovisioningStart = &now
 
 	deleteCtx, cancel := context.WithTimeout(ctx, anxtypes.DeleteRequestTimeout)
 	defer cancel()
 
-	// first check whether there is an provisioning ongoing
-	if status.DeprovisioningID == "" {
-		// Nothing was ever provisioned, so there is nothing to deprovision.
-		if status.InstanceID == "" {
+	provisioningClient := getSDKClient(&machine.Name).V1().VSphere().Provisioning()
+	response, err := provisioningClient.Deprovision(deleteCtx, inst.ID(), false)
+	if err != nil {
+		// The VM is already gone, so we are done.
+		if anxsdkcommon.IsNotFoundError(err) {
 			return true, nil
 		}
-
-		response, err := provisioningClient.Deprovision(deleteCtx, status.InstanceID, false)
-		if err != nil {
-			// The VM is already gone, so we are done.
-			if anxsdkcommon.IsNotFoundError(err) {
-				return true, nil
-			}
-			return false, newError(common.DeleteMachineError, "failed to delete machine: %v", err)
-		}
-		status.DeprovisioningID = response.Identifier
+		return false, newError(common.DeleteMachineError, "failed to delete machine: %v", err)
 	}
+	status.DeprovisioningID = response.Identifier
 
-	return isTaskDone(deleteCtx, provisioningClient, status.DeprovisioningID)
-}
+	log.Infow("Deprovisioning request accepted, waiting for completion", "machine", machine.Name, "instanceID", inst.ID(), "deprovisioningID", response.Identifier)
 
-func isTaskDone(ctx context.Context, provisioningAPI vsphere.ProvisioningAPI, progressIdentifier string) (bool, error) {
-	if progressIdentifier == "" {
-		return true, nil
-	}
-
-	response, err := provisioningAPI.GetProvisioningProgress(ctx, progressIdentifier)
-	if err != nil {
+	if err := waitForDeletion(ctx, log, provisioningClient, response.Identifier); err != nil {
 		return false, err
 	}
 
-	switch response.Status {
-	case vsphere.ProvisioningStatusSuccess:
-		return true, nil
-	case vsphere.ProvisioningStatusInProgress:
-		return false, nil
-	case vsphere.ProvisioningStatusCancelled,
-		vsphere.ProvisioningStatusFailed:
-		taskErrors, _ := json.Marshal(response.Errors)
-		return true, fmt.Errorf("task failed with: %s", taskErrors)
-	default:
-		return false, fmt.Errorf("unexpected provisioning status %q for task %q", response.Status, progressIdentifier)
+	log.Infow("VM deprovisioned successfully", "machine", machine.Name, "instanceID", inst.ID())
+
+	return true, nil
+}
+
+// waitForDeletion blocks until the deprovisioning task with the given
+// identifier finished. Any failure surfaces as an error so the
+// machine-controller retries Cleanup.
+func waitForDeletion(ctx context.Context, log *zap.SugaredLogger, provisioningAPI vsphere.ProvisioningAPI, taskIdentifier string) error {
+	err := wait.PollUntilContextTimeout(ctx, provisioningPollInterval, provisioningPollTimeout, false, func(ctx context.Context) (bool, error) {
+		progress, err := provisioningAPI.GetProvisioningProgress(ctx, taskIdentifier)
+		if err != nil {
+			// transient API hiccup while polling - keep waiting
+			log.Infow("failed to fetch deprovisioning progress, retrying", "deprovisioningID", taskIdentifier, "error", err)
+			return false, nil
+		}
+
+		switch progress.Status {
+		case vsphere.ProvisioningStatusSuccess:
+			return true, nil
+		case vsphere.ProvisioningStatusInProgress:
+			return false, nil
+		case vsphere.ProvisioningStatusCancelled,
+			vsphere.ProvisioningStatusFailed:
+			taskErrors, _ := json.Marshal(progress.Errors)
+			return false, fmt.Errorf("task failed with: %s", taskErrors)
+		default:
+			// keep waiting - the engine may report queued/unknown states while
+			// the VM is being removed; an error here would just be retried
+			log.Warnw("unexpected deprovisioning status, keeping waiting", "deprovisioningID", taskIdentifier, "status", progress.Status)
+			return false, nil
+		}
+	})
+	if err != nil {
+		return err
 	}
+
+	return nil
 }
 
 func (p *provider) MigrateUID(_ context.Context, _ *zap.SugaredLogger, _ *clusterv1alpha1.Machine, _ k8stypes.UID) error {
@@ -566,22 +581,18 @@ func (p *provider) SetMetricsForMachines(_ clusterv1alpha1.MachineList) error {
 }
 
 // getProviderStatus decodes the Anexia ProviderStatus from the Machine object.
-//
-// A decode failure must not be swallowed: this status is the only place where
-// the instance and reserved IPs of a Machine are recorded (nothing is tagged
-// with the Machine UID on the Anexia side and MigrateUID is a no-op), so
-// treating an unreadable status as "empty" would make the controller provision
-// a second VM and orphan the existing one together with its reserved IPs.
-func getProviderStatus(log *zap.SugaredLogger, machine *clusterv1alpha1.Machine) (anxtypes.ProviderStatus, error) {
+// On a decode failure it returns a fresh, empty status - the machine lookup is
+// not based on the status, so an unreadable status must not block the flow.
+func getProviderStatus(log *zap.SugaredLogger, machine *clusterv1alpha1.Machine) anxtypes.ProviderStatus {
 	var providerStatus anxtypes.ProviderStatus
 	status := machine.Status.ProviderStatus
 	if status != nil && status.Raw != nil {
 		if err := json.Unmarshal(status.Raw, &providerStatus); err != nil {
 			log.Errorw("Failed to parse status from machine object", "error", err)
-			return anxtypes.ProviderStatus{}, fmt.Errorf("failed to parse provider status from machine object: %w", err)
+			return anxtypes.ProviderStatus{}
 		}
 	}
-	return providerStatus, nil
+	return providerStatus
 }
 
 // newError creates a terminal error matching to the provider interface.
@@ -613,8 +624,7 @@ func updateMachineStatus(machine *clusterv1alpha1.Machine, status anxtypes.Provi
 }
 
 func wrapAnexiaError(err error, msg string) error {
-	var sdkError *anxsdkcommon.APIError
-	if errors.As(err, &sdkError) {
+	if sdkError, ok := errors.AsType[*anxsdkcommon.APIError](err); ok {
 		if sdkError.StatusCode == http.StatusForbidden || sdkError.StatusCode == http.StatusUnauthorized {
 			return cloudprovidererrors.TerminalError{
 				Reason:  common.InvalidConfigurationMachineError,

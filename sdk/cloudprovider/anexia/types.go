@@ -17,9 +17,9 @@ limitations under the License.
 package anexia
 
 import (
-	"encoding/json"
 	"time"
 
+	"k8c.io/machine-controller/sdk/jsonutil"
 	"k8c.io/machine-controller/sdk/providerconfig"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -32,9 +32,7 @@ const (
 	GetRequestTimeout    = 1 * time.Minute
 	DeleteRequestTimeout = 1 * time.Minute
 
-	IPStateBound          = "Bound"
-	IPStateUnbound        = "Unbound"
-	IPProvisioningExpires = 1800 * time.Second
+	IPProvisioningExpires = 5 * time.Minute
 
 	VirtioNIC = "virtio"
 )
@@ -44,8 +42,8 @@ type RawDisk struct {
 	// Size (in Gibibyte) specifies the size of the disk.
 	Size int `json:"size"`
 	// PerformanceType specifies the performance of the disk.
-	PerformanceType providerconfig.ConfigVarString `json:"performanceType"`
-	// Name as human readable identifier for the disk
+	PerformanceType string `json:"performanceType"`
+	// Name as human-readable identifier for the disk
 	Name string `json:"name"`
 	// Identifier of the disk to maintain engine sync
 	Identifier string `json:"identifier,omitempty"`
@@ -54,12 +52,12 @@ type RawDisk struct {
 // RawNetwork specifies a single network interface.
 type RawNetwork struct {
 	// Identifier of the VLAN to attach this network interface to.
-	VlanID providerconfig.ConfigVarString `json:"vlan"`
+	VlanID string `json:"vlan"`
 
 	// IDs of prefixes to reserve IP addresses from for each Machine on network interface.
 	//
 	// Empty list means that no IPs will be reserved, but the interface will still be added.
-	PrefixIDs []providerconfig.ConfigVarString `json:"prefixes"`
+	PrefixIDs []string `json:"prefixes"`
 
 	// Bandwidth limit in MBit/s on the network interface. Allowed values are: 100, 1000, 10000.
 	//
@@ -72,15 +70,19 @@ type RawNetwork struct {
 
 // RawConfig contains all the configuration values for VMs to create, with some values maybe being fetched from secrets.
 type RawConfig struct {
+	// Deprecated, no longer works to specify Token here.
+	// Use the environment variable AnxTokenEnv instead.
+	Token string `json:"token"`
+
 	// LocationID specifies the datacenter location.
-	LocationID providerconfig.ConfigVarString `json:"locationID"`
+	LocationID string `json:"locationID"`
 
 	// TemplateID specifies the template exactly, however most cases should use Template and TemplateBuild instead.
-	TemplateID providerconfig.ConfigVarString `json:"templateID"`
+	TemplateID string `json:"templateID"`
 	// Template specifies the template name.
-	Template providerconfig.ConfigVarString `json:"template"`
+	Template string `json:"template"`
 	// TemplateBuild specifies the template build.
-	TemplateBuild providerconfig.ConfigVarString `json:"templateBuild"`
+	TemplateBuild string `json:"templateBuild"`
 
 	// CPUs specify the number of CPUs of the machine
 	CPUs int `json:"cpus"`
@@ -97,36 +99,33 @@ type RawConfig struct {
 	// Disks specifies the additional disks.
 	Disks []RawDisk `json:"disks"`
 
+	// Deprecated, use Networks instead.
+	// Is kept for backwards-compatibility.
+	VlanID string `json:"vlanID"`
+
 	// Configuration of the network interfaces. At least one entry with at
 	// least one Prefix is required.
 	Networks []RawNetwork `json:"networks"`
 
+	// AvailabilityZone specifies the zone where the machine should be deployed.
 	AvailabilityZone string `json:"availability_zone,omitempty"`
 }
 
-type NetworkAddressStatus struct {
-	ReservedIP            string    `json:"reservedIP"`
-	IPState               string    `json:"ipState"`
-	IPProvisioningExpires time.Time `json:"ipProvisioningExpires"`
-}
-
-type NetworkStatus struct {
-	// each entry belongs to a config.Networks.Prefix entry at the same index
-	Addresses []NetworkAddressStatus `json:"addresses"`
-}
-
 type ProviderStatus struct {
-	InstanceID       string             `json:"instanceID"`
-	ProvisioningID   string             `json:"provisioningID"`
-	DeprovisioningID string             `json:"deprovisioningID"`
-	Conditions       []metav1.Condition `json:"conditions,omitempty"`
+	InstanceID string `json:"instanceID"`
 
-	// each entry belongs to the config.Networks entry at the same index
-	Networks []NetworkStatus `json:"networkStatus,omitempty"`
+	// The following fields are written for debugging purposes only and must
+	// never be read to drive any logic.
+	ProvisioningID   string `json:"provisioningID"`
+	DeprovisioningID string `json:"deprovisioningID"`
+
+	ProvisioningStart   *metav1.Time `json:"provisioningStart,omitempty"`
+	ProvisioningDone    *metav1.Time `json:"provisioningDone,omitempty"`
+	DeprovisioningStart *metav1.Time `json:"deprovisioningStart,omitempty"`
 }
 
 func GetConfig(pconfig providerconfig.Config) (*RawConfig, error) {
 	rawConfig := &RawConfig{}
 
-	return rawConfig, json.Unmarshal(pconfig.CloudProviderSpec.Raw, rawConfig)
+	return rawConfig, jsonutil.StrictUnmarshal(pconfig.CloudProviderSpec.Raw, rawConfig)
 }

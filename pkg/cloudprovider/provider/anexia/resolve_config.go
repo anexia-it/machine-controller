@@ -62,18 +62,8 @@ type resolvedConfig struct {
 	AvailabilityZone string
 }
 
-func (p *provider) resolveTemplateID(ctx context.Context, provisioningAPI vsphere.ProvisioningAPI, config anxtypes.RawConfig, locationID string) (string, error) {
-	templateName, err := p.configVarResolver.GetStringValue(config.Template)
-	if err != nil {
-		return "", fmt.Errorf("failed to get 'template': %w", err)
-	}
-
-	templateBuild, err := p.configVarResolver.GetStringValue(config.TemplateBuild)
-	if err != nil {
-		return "", fmt.Errorf("failed to get 'templateBuild': %w", err)
-	}
-
-	template, err := provisioningAPI.FindNamedTemplate(ctx, locationID, templateName, templateBuild)
+func resolveTemplateID(ctx context.Context, provisioningAPI vsphere.ProvisioningAPI, config anxtypes.RawConfig, locationID string) (string, error) {
+	template, err := provisioningAPI.FindNamedTemplate(ctx, locationID, config.Template, config.TemplateBuild)
 	if err != nil {
 		return "", fmt.Errorf("failed to retrieve named template: %w", err)
 	}
@@ -81,32 +71,26 @@ func (p *provider) resolveTemplateID(ctx context.Context, provisioningAPI vspher
 	return template.ID, nil
 }
 
-func (p *provider) resolveNetworkConfig(log *zap.SugaredLogger, config anxtypes.RawConfig) (*[]resolvedNetwork, error) {
+func resolveNetworkConfig(log *zap.SugaredLogger, config anxtypes.RawConfig) (*[]resolvedNetwork, error) {
+	// legacy single-VLAN config: keep specs that only set the deprecated
+	// top-level vlanID working by turning it into one network without a prefix
+	if len(config.Networks) == 0 {
+		if config.VlanID != "" {
+			log.Info("Configuration uses the deprecated VlanID attribute, migrate to the Networks array instead.")
+			return &[]resolvedNetwork{{VlanID: config.VlanID, Prefixes: []string{""}}}, nil
+		}
+	}
+
 	ret := make([]resolvedNetwork, len(config.Networks))
 	for netIndex, net := range config.Networks {
-		vlanID, err := p.configVarResolver.GetStringValue(net.VlanID)
-		if err != nil {
-			return nil, fmt.Errorf("failed to get 'vlanID' for network %v: %w", netIndex, err)
-		}
-
-		prefixes := make([]string, len(net.PrefixIDs))
-		for prefixIndex, prefix := range net.PrefixIDs {
-			prefixID, err := p.configVarResolver.GetStringValue(prefix)
-			if err != nil {
-				return nil, fmt.Errorf("failed to get 'prefixID' for network %v, prefix %v: %w", netIndex, prefixIndex, err)
-			}
-
-			prefixes[prefixIndex] = prefixID
-		}
-
-		bandwidthLimit, err := p.resolveBandwidthLimitConfig(net)
+		bandwidthLimit, err := resolveBandwidthLimitConfig(net)
 		if err != nil {
 			return nil, fmt.Errorf("failed to parse bandwidth limit: %w", err)
 		}
 
 		ret[netIndex] = resolvedNetwork{
-			VlanID:         vlanID,
-			Prefixes:       prefixes,
+			VlanID:         net.VlanID,
+			Prefixes:       net.PrefixIDs,
 			BandwidthLimit: bandwidthLimit,
 		}
 	}
@@ -114,7 +98,7 @@ func (p *provider) resolveNetworkConfig(log *zap.SugaredLogger, config anxtypes.
 	return &ret, nil
 }
 
-func (p *provider) resolveBandwidthLimitConfig(config anxtypes.RawNetwork) (int, error) {
+func resolveBandwidthLimitConfig(config anxtypes.RawNetwork) (int, error) {
 	switch config.BandwidthLimit {
 	case 0, 100, 1_000, 10_000:
 		return config.BandwidthLimit, nil
@@ -123,27 +107,23 @@ func (p *provider) resolveBandwidthLimitConfig(config anxtypes.RawNetwork) (int,
 	}
 }
 
-func (p *provider) resolveDiskConfig(_ *zap.SugaredLogger, config anxtypes.RawConfig) (*[]resolvedDisk, error) {
+func resolveDiskConfig(_ *zap.SugaredLogger, config anxtypes.RawConfig) (*[]resolvedDisk, error) {
 	ret := make([]resolvedDisk, len(config.Disks))
 
 	for idx, disk := range config.Disks {
-		performanceType, err := p.configVarResolver.GetStringValue(disk.PerformanceType)
-		if err != nil {
-			return nil, fmt.Errorf("failed to get 'performanceType' of disk %v: %w", idx, err)
-		}
-
 		ret[idx] = resolvedDisk{
 			RawDisk:         disk,
-			PerformanceType: performanceType,
+			PerformanceType: disk.PerformanceType,
 		}
 	}
 
 	return &ret, nil
 }
 
-func (p *provider) resolveConfig(ctx context.Context, log *zap.SugaredLogger, config anxtypes.RawConfig) (*resolvedConfig, error) {
-	var err error
+func resolveConfig(ctx context.Context, log *zap.SugaredLogger, config anxtypes.RawConfig) (*resolvedConfig, error) {
 	ret := resolvedConfig{
+		LocationID:          config.LocationID,
+		TemplateID:          config.TemplateID,
 		CPUs:                config.CPUs,
 		CPUPerformanceType:  config.CPUPerformanceType,
 		DiskSize:            config.DiskSize,
@@ -152,23 +132,21 @@ func (p *provider) resolveConfig(ctx context.Context, log *zap.SugaredLogger, co
 		AvailabilityZone:    config.AvailabilityZone,
 	}
 
-	ret.LocationID, err = p.configVarResolver.GetStringValue(config.LocationID)
-	if err != nil {
-		return nil, fmt.Errorf("failed to get 'locationID': %w", err)
+	if ret.DiskPerformanceType == "" {
+		ret.DiskPerformanceType = string(defaultDiskType)
 	}
 
-	ret.TemplateID, err = p.configVarResolver.GetStringValue(config.TemplateID)
-	if err != nil {
-		return nil, fmt.Errorf("failed to get 'templateID': %w", err)
+	if ret.CPUPerformanceType == "" {
+		ret.CPUPerformanceType = string(defaultCPUPerformanceType)
 	}
 
-	diskConfig, err := p.resolveDiskConfig(log, config)
+	diskConfig, err := resolveDiskConfig(log, config)
 	if err != nil {
 		return nil, fmt.Errorf("failed to resolve disk config: %w", err)
 	}
 	ret.Disks = *diskConfig
 
-	networkConfig, err := p.resolveNetworkConfig(log, config)
+	networkConfig, err := resolveNetworkConfig(log, config)
 	if err != nil {
 		return nil, fmt.Errorf("failed to resolve network config: %w", err)
 	}
@@ -178,7 +156,7 @@ func (p *provider) resolveConfig(ctx context.Context, log *zap.SugaredLogger, co
 	if ret.TemplateID == "" {
 		provisioningClient := getSDKClient(nil).V1().VSphere().Provisioning()
 
-		templateID, err := p.resolveTemplateID(ctx, provisioningClient, config, ret.LocationID)
+		templateID, err := resolveTemplateID(ctx, provisioningClient, config, ret.LocationID)
 		if err != nil {
 			return nil, fmt.Errorf("failed retrieving template id from named template: %w", err)
 		}

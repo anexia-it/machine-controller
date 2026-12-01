@@ -31,37 +31,13 @@ import (
 
 func networkInterfacesForProvisioning(ctx context.Context, reconcileContext reconcileContext, log *zap.SugaredLogger, addressAPI ipam.AddressAPI) ([]vsphere.ProvisioningRequestNetwork, error) {
 	config := reconcileContext.Config
-	status := reconcileContext.Status
-
-	// make sure we have the status.Networks array allocated to fill it with
-	// data, warning if we already have something but not matching the
-	// configuration.
-	if len(status.Networks) != len(config.Networks) {
-		if len(status.Networks) != 0 {
-			log.Warn("size of status.Networks != config.Networks, this should not happen in normal operation - ignoring existing status")
-		}
-
-		status.Networks = make([]anxtypes.NetworkStatus, len(config.Networks))
-	}
 
 	ret := make([]vsphere.ProvisioningRequestNetwork, len(config.Networks))
 	for netIndex, network := range config.Networks {
-		networkStatus := &status.Networks[netIndex]
 		addresses := make([]string, len(network.Prefixes))
 
 		for prefixIndex, prefix := range network.Prefixes {
-			// make sure we have the address status array allocated to fill it
-			// with our IP reserve status, warning if we already have something
-			// there but not matching the configuration.
-			if len(networkStatus.Addresses) != len(network.Prefixes) {
-				if len(networkStatus.Addresses) != 0 {
-					log.Warnf("size of status.Networks[%[1]v].Addresses != config.Networks[%[1]v].Prefixes, this should not happen in normal operation - ignoring existing status", netIndex)
-				}
-
-				networkStatus.Addresses = make([]anxtypes.NetworkAddressStatus, len(network.Prefixes))
-			}
-
-			reservedIP, err := getIPAddress(ctx, reconcileContext, log, &network, prefix, &networkStatus.Addresses[prefixIndex], addressAPI)
+			reservedIP, err := getIPAddress(ctx, reconcileContext, log, &network, prefix, addressAPI)
 			if err != nil {
 				return nil, newError(common.CreateMachineError, "failed to reserve IP: %v", err)
 			}
@@ -94,13 +70,7 @@ func networkInterfacesForProvisioning(ctx context.Context, reconcileContext reco
 // again.. it's not too expensive of a Mutex.
 var _engsup3404mutex sync.Mutex
 
-func getIPAddress(ctx context.Context, reconcileContext reconcileContext, log *zap.SugaredLogger, network *resolvedNetwork, prefix string, status *anxtypes.NetworkAddressStatus, addressAPI ipam.AddressAPI) (string, error) {
-	// only use IP if it is still unbound
-	if status.ReservedIP != "" && status.IPState == anxtypes.IPStateUnbound && (!status.IPProvisioningExpires.IsZero() && status.IPProvisioningExpires.After(time.Now())) {
-		log.Infow("Re-using already provisioned IP", "ip", status.ReservedIP)
-		return status.ReservedIP, nil
-	}
-
+func getIPAddress(ctx context.Context, reconcileContext reconcileContext, log *zap.SugaredLogger, network *resolvedNetwork, prefix string, addressAPI ipam.AddressAPI) (string, error) {
 	_engsup3404mutex.Lock()
 	defer _engsup3404mutex.Unlock()
 
@@ -128,32 +98,9 @@ func getIPAddress(ctx context.Context, reconcileContext reconcileContext, log *z
 	}
 
 	ip := res.Data[0].Text
-	status.ReservedIP = ip
-	status.IPState = anxtypes.IPStateUnbound
-	status.IPProvisioningExpires = time.Now().Add(anxtypes.IPProvisioningExpires)
+	identifier := res.Data[0].Identifier
 
-	log.Infow("Successfully created IP", "ip", ip)
+	log.Infow("Successfully created IP", "ip", ip, "ip_identifier", identifier)
 
 	return ip, nil
-}
-
-func networkReservedAddresses(status *anxtypes.ProviderStatus) []string {
-	ret := make([]string, 0)
-	for _, network := range status.Networks {
-		for _, address := range network.Addresses {
-			if address.ReservedIP != "" && address.IPState == anxtypes.IPStateBound {
-				ret = append(ret, address.ReservedIP)
-			}
-		}
-	}
-
-	return ret
-}
-
-func networkStatusMarkIPsBound(status *anxtypes.ProviderStatus) {
-	for network := range status.Networks {
-		for addr := range status.Networks[network].Addresses {
-			status.Networks[network].Addresses[addr].IPState = anxtypes.IPStateBound
-		}
-	}
 }

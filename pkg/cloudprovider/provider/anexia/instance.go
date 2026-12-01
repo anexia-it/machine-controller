@@ -26,10 +26,7 @@ import (
 )
 
 type anexiaInstance struct {
-	isCreating        bool
-	isDeleting        bool
-	info              *vsphere.InfoGetResponse
-	reservedAddresses []string
+	info *vsphere.InfoGetResponse
 }
 
 func (ai *anexiaInstance) Name() string {
@@ -58,12 +55,6 @@ func (ai *anexiaInstance) ProviderID() string {
 func (ai *anexiaInstance) Addresses() map[string]corev1.NodeAddressType {
 	addresses := map[string]corev1.NodeAddressType{}
 
-	if ai.reservedAddresses != nil {
-		for _, reservedIP := range ai.reservedAddresses {
-			addresses[reservedIP] = corev1.NodeExternalIP
-		}
-	}
-
 	if ai.info != nil {
 		for _, network := range ai.info.Network {
 			for _, ip := range network.IPsv4 {
@@ -88,13 +79,6 @@ func (ai *anexiaInstance) Addresses() map[string]corev1.NodeAddressType {
 }
 
 func (ai *anexiaInstance) Status() instance.Status {
-	if ai.isDeleting {
-		return instance.StatusDeleting
-	}
-	if ai.isCreating {
-		return instance.StatusCreating
-	}
-
 	if ai.info != nil {
 		if ai.info.Status == vsphere.PowerStatePoweredOn {
 			return instance.StatusRunning

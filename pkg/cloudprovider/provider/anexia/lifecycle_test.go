@@ -19,92 +19,25 @@ package anexia
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
-	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
-	"github.com/anexia/go-anxsdk"
+	anxsdkfake "github.com/anexia/go-anxsdk/fake"
+	"github.com/anexia/go-anxsdk/paging"
+	anxsdkcommon "github.com/anexia/go-anxsdk/v1/common"
+	"github.com/anexia/go-anxsdk/v1/ipam"
 	"github.com/anexia/go-anxsdk/v1/vsphere"
-	"github.com/gophercloud/gophercloud/testhelper"
 	"go.uber.org/zap"
-	"k8s.io/client-go/kubernetes/scheme"
-	fakectrlruntimeclient "sigs.k8s.io/controller-runtime/pkg/client/fake"
 
-	cloudprovidertypes "k8c.io/machine-controller/pkg/cloudprovider/types"
+	cloudprovidererrors "k8c.io/machine-controller/pkg/cloudprovider/errors"
 	clusterv1alpha1 "k8c.io/machine-controller/sdk/apis/cluster/v1alpha1"
 	anxtypes "k8c.io/machine-controller/sdk/cloudprovider/anexia"
 
-	"k8s.io/apimachinery/pkg/api/meta"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 )
-
-// newTestProvider wires the provider up against the given mux. These tests are
-// deliberately not parallel: they swap the package-level getSDKClient seam.
-func newTestProvider(t *testing.T, mux *http.ServeMux) (*provider, *clusterv1alpha1.Machine, *cloudprovidertypes.ProviderData) {
-	t.Helper()
-
-	server := httptest.NewServer(mux)
-	t.Cleanup(server.Close)
-
-	original := getSDKClient
-	getSDKClient = func(*string) *anxsdk.Client {
-		return anxsdk.NewClient(anxsdk.WithBaseURL(server.URL), anxsdk.WithHTTPClient(server.Client()))
-	}
-	t.Cleanup(func() { getSDKClient = original })
-
-	if err := clusterv1alpha1.SchemeBuilder.AddToScheme(scheme.Scheme); err != nil {
-		t.Fatalf("failed to add clusterv1alpha1 to scheme: %v", err)
-	}
-
-	machinedeployment := &clusterv1alpha1.MachineDeployment{
-		ObjectMeta: metav1.ObjectMeta{
-			Name: testMachineDeploymentName,
-			Labels: map[string]string{
-				"ake-nodepool": "NODEPOOL-ID-OLD-POSITION",
-			},
-			Annotations: map[string]string{
-				"k8s.anx.io/nodepool-engine-id": "NODEPOOL-ID-NEW-POSITION",
-			},
-		},
-	}
-	machineset := &clusterv1alpha1.MachineSet{
-		ObjectMeta: metav1.ObjectMeta{
-			Name: testMachineSetName,
-			OwnerReferences: []metav1.OwnerReference{
-				{
-					Kind: "MachineDeployment",
-					Name: testMachineDeploymentName,
-				},
-			},
-		},
-	}
-	machine := &clusterv1alpha1.Machine{
-		ObjectMeta: metav1.ObjectMeta{
-			Name: testMachineName,
-			OwnerReferences: []metav1.OwnerReference{
-				{
-					Kind: "MachineSet",
-					Name: testMachineSetName,
-				},
-			},
-		},
-	}
-
-	var fakeClient = fakectrlruntimeclient.
-		NewClientBuilder().
-		WithScheme(scheme.Scheme).
-		WithObjects(machinedeployment, machineset, machine).
-		Build()
-
-	data := &cloudprovidertypes.ProviderData{
-		Update: func(*clusterv1alpha1.Machine, ...cloudprovidertypes.MachineModifier) error { return nil },
-		Client: fakeClient,
-	}
-
-	return &provider{}, machine, data
-}
 
 func setProviderStatus(t *testing.T, machine *clusterv1alpha1.Machine, status anxtypes.ProviderStatus) {
 	t.Helper()
@@ -116,147 +49,381 @@ func setProviderStatus(t *testing.T, machine *clusterv1alpha1.Machine, status an
 	machine.Status.ProviderStatus = &runtime.RawExtension{Raw: raw}
 }
 
-func progressHandler(t *testing.T, taskID string, progress vsphere.ProvisioningProgress) *http.ServeMux {
-	t.Helper()
+func TestCreateProvisionsVM(t *testing.T) {
+	setFastPolling(t)
 
-	mux := http.NewServeMux()
-	mux.HandleFunc("/api/vsphere/v1/provisioning/progress.json/"+taskID, func(w http.ResponseWriter, _ *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		if err := json.NewEncoder(w).Encode(progress); err != nil {
-			t.Errorf("encoding progress: %v", err)
-		}
-	})
+	client := anxsdkfake.NewClient()
+	client.Addresses().ReserveRandomReturns(paging.PagedResponse[ipam.AddressReserveResponseItem]{
+		Data: []ipam.AddressReserveResponseItem{{Identifier: testIPIdentifier, Text: testPublicIPv4}},
+	}, nil)
+	client.Provisioning().ProvisionTemplateReturns(vsphere.ProvisioningResponse{TaskIdentifier: testTaskID}, nil)
+	client.Provisioning().GetProvisioningProgressReturnsOnCall(0, vsphere.ProvisioningProgress{
+		TaskIdentifier: testTaskID,
+		Status:         vsphere.ProvisioningStatusInProgress,
+	}, nil)
+	client.Provisioning().GetProvisioningProgressReturnsOnCall(1, vsphere.ProvisioningProgress{
+		TaskIdentifier: testTaskID,
+		Status:         vsphere.ProvisioningStatusSuccess,
+		VMIdentifier:   testInstanceID,
+	}, nil)
+	client.Resources().AssignTagReturns(nil)
+	client.Info().GetReturns(&vsphere.InfoGetResponse{
+		Identifier: testInstanceID,
+		Name:       testMachineName,
+		Status:     vsphere.PowerStatePoweredOn,
+		Network: []vsphere.InfoGetResponseNetwork{
+			{IPsv4: []string{testPublicIPv4}},
+		},
+	}, nil)
 
-	return mux
+	p, machine, data := newTestProvider(t, client)
+	setMachineSpec(t, machine)
+
+	inst, err := p.Create(context.Background(), zap.NewNop().Sugar(), machine, data, "#!/usr/bin/bash\necho asdf")
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	if inst.ID() != testInstanceID {
+		t.Errorf("expected instance ID %q, got %q", testInstanceID, inst.ID())
+	}
+	if inst.Name() != testMachineName {
+		t.Errorf("expected instance name %q, got %q", testMachineName, inst.Name())
+	}
+	if _, found := inst.Addresses()[testPublicIPv4]; !found {
+		t.Errorf("expected instance addresses to contain %q, got %v", testPublicIPv4, inst.Addresses())
+	}
+
+	status := machineStatus(t, data)
+	if status.InstanceID != testInstanceID {
+		t.Errorf("expected InstanceID to be persisted, got %q", status.InstanceID)
+	}
+	if status.ProvisioningID != "" {
+		t.Errorf("expected ProvisioningID to be cleared, got %q", status.ProvisioningID)
+	}
+	if status.ProvisioningStart == nil {
+		t.Error("expected ProvisioningStart to be written")
+	}
+	if status.ProvisioningDone == nil {
+		t.Error("expected ProvisioningDone to be written")
+	}
+
+	// the machine must be tagged in the engine
+	if client.Resources().AssignTagCallCount() != 3 {
+		t.Errorf("expected the VM to be tagged 3 times, got %d", client.Resources().AssignTagCallCount())
+	}
 }
 
-// Covers the former panic in isTaskDone: an unexpected status value from the
-// API must surface as an error rather than crash the controller.
-func TestIsTaskDoneUnknownStatus(t *testing.T) {
-	mux := progressHandler(t, testTaskID, vsphere.ProvisioningProgress{
+func TestCreateAdoptsExistingVM(t *testing.T) {
+	client := anxsdkfake.NewClient()
+	client.Search().ByNameReturns(paging.PagedResponse[vsphere.SearchResult]{
+		Data: []vsphere.SearchResult{{Identifier: testInstanceID, Name: testMachineName}},
+	}, nil)
+	client.Info().GetReturns(&vsphere.InfoGetResponse{
+		Identifier: testInstanceID,
+		Name:       testMachineName,
+		Status:     vsphere.PowerStatePoweredOn,
+		Network: []vsphere.InfoGetResponseNetwork{
+			{IPsv4: []string{testPublicIPv4}},
+		},
+	}, nil)
+
+	p, machine, data := newTestProvider(t, client)
+	setMachineSpec(t, machine)
+
+	inst, err := p.Create(context.Background(), zap.NewNop().Sugar(), machine, data, "userdata")
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if inst.ID() != testInstanceID {
+		t.Errorf("expected instance ID %q, got %q", testInstanceID, inst.ID())
+	}
+
+	// the existing VM must be adopted instead of provisioning a duplicate
+	if client.Provisioning().ProvisionTemplateCallCount() != 0 {
+		t.Error("expected no provisioning request when the VM already exists")
+	}
+
+	// the adopted instance ID must be persisted into the status
+	if status := machineStatus(t, data); status.InstanceID != testInstanceID {
+		t.Errorf("expected InstanceID to be persisted, got %q", status.InstanceID)
+	}
+}
+
+func TestCreateProvisioningFailed(t *testing.T) {
+	setFastPolling(t)
+
+	client := anxsdkfake.NewClient()
+	client.Addresses().ReserveRandomReturns(paging.PagedResponse[ipam.AddressReserveResponseItem]{
+		Data: []ipam.AddressReserveResponseItem{{Identifier: testIPIdentifier, Text: testPublicIPv4}},
+	}, nil)
+	client.Provisioning().ProvisionTemplateReturns(vsphere.ProvisioningResponse{TaskIdentifier: testTaskID}, nil)
+	client.Provisioning().GetProvisioningProgressReturns(vsphere.ProvisioningProgress{
+		TaskIdentifier: testTaskID,
+		Status:         vsphere.ProvisioningStatusFailed,
+		Errors:         []string{"no capacity"},
+	}, nil)
+
+	p, machine, data := newTestProvider(t, client)
+	setMachineSpec(t, machine)
+
+	_, err := p.Create(context.Background(), zap.NewNop().Sugar(), machine, data, "userdata")
+	if err == nil {
+		t.Fatal("expected an error for a failed provisioning task")
+	}
+	if !strings.Contains(err.Error(), "no capacity") {
+		t.Errorf("error should carry the API's reason, got %q", err.Error())
+	}
+	// a failed provisioning must be retryable so the machine is re-provisioned
+	if ok, _, _ := cloudprovidererrors.IsTerminalError(err); ok {
+		t.Errorf("expected a transient error, got terminal error %v", err)
+	}
+}
+
+func TestCreateProvisioningCancelled(t *testing.T) {
+	setFastPolling(t)
+
+	client := anxsdkfake.NewClient()
+	client.Addresses().ReserveRandomReturns(paging.PagedResponse[ipam.AddressReserveResponseItem]{
+		Data: []ipam.AddressReserveResponseItem{{Identifier: testIPIdentifier, Text: testPublicIPv4}},
+	}, nil)
+	client.Provisioning().ProvisionTemplateReturns(vsphere.ProvisioningResponse{TaskIdentifier: testTaskID}, nil)
+	client.Provisioning().GetProvisioningProgressReturns(vsphere.ProvisioningProgress{
+		TaskIdentifier: testTaskID,
+		Status:         vsphere.ProvisioningStatusCancelled,
+		Errors:         []string{"cancelled by operator"},
+	}, nil)
+
+	p, machine, data := newTestProvider(t, client)
+	setMachineSpec(t, machine)
+
+	_, err := p.Create(context.Background(), zap.NewNop().Sugar(), machine, data, "userdata")
+	if err == nil {
+		t.Fatal("expected an error for a cancelled provisioning task")
+	}
+	if !strings.Contains(err.Error(), "cancelled by operator") {
+		t.Errorf("error should carry the API's reason, got %q", err.Error())
+	}
+	if ok, _, _ := cloudprovidererrors.IsTerminalError(err); ok {
+		t.Errorf("expected a transient error, got terminal error %v", err)
+	}
+}
+
+func TestCreateProvisioningTimeout(t *testing.T) {
+	setFastPolling(t)
+
+	client := anxsdkfake.NewClient()
+	client.Addresses().ReserveRandomReturns(paging.PagedResponse[ipam.AddressReserveResponseItem]{
+		Data: []ipam.AddressReserveResponseItem{{Identifier: testIPIdentifier, Text: testPublicIPv4}},
+	}, nil)
+	client.Provisioning().ProvisionTemplateReturns(vsphere.ProvisioningResponse{TaskIdentifier: testTaskID}, nil)
+	client.Provisioning().GetProvisioningProgressReturns(vsphere.ProvisioningProgress{
+		TaskIdentifier: testTaskID,
+		Status:         vsphere.ProvisioningStatusInProgress,
+	}, nil)
+
+	p, machine, data := newTestProvider(t, client)
+	setMachineSpec(t, machine)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+
+	_, err := p.Create(ctx, zap.NewNop().Sugar(), machine, data, "userdata")
+	if err == nil {
+		t.Fatal("expected a timeout error")
+	}
+	if ok, _, _ := cloudprovidererrors.IsTerminalError(err); ok {
+		t.Errorf("expected a transient error, got terminal error %v", err)
+	}
+}
+
+func TestCreateProvisioningUnknownStatusWaits(t *testing.T) {
+	setFastPolling(t)
+
+	client := anxsdkfake.NewClient()
+	client.Addresses().ReserveRandomReturns(paging.PagedResponse[ipam.AddressReserveResponseItem]{
+		Data: []ipam.AddressReserveResponseItem{{Identifier: testIPIdentifier, Text: testPublicIPv4}},
+	}, nil)
+	client.Provisioning().ProvisionTemplateReturns(vsphere.ProvisioningResponse{TaskIdentifier: testTaskID}, nil)
+	// an unexpected status must be treated like "in progress": keep waiting
+	// until the timeout instead of failing immediately
+	client.Provisioning().GetProvisioningProgressReturns(vsphere.ProvisioningProgress{
 		TaskIdentifier: testTaskID,
 		Status:         "something-new",
-	})
+	}, nil)
 
-	p, _, _ := newTestProvider(t, mux)
-	_ = p
+	p, machine, data := newTestProvider(t, client)
+	setMachineSpec(t, machine)
 
-	client := getSDKClient(nil).V1().VSphere().Provisioning()
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
 
-	done, err := isTaskDone(context.Background(), client, testTaskID)
+	_, err := p.Create(ctx, zap.NewNop().Sugar(), machine, data, "userdata")
 	if err == nil {
-		t.Fatal("expected an error for an unknown provisioning status, got nil")
+		t.Fatal("expected a timeout error")
 	}
-	if done {
-		t.Error("expected done=false for an unknown provisioning status")
-	}
-	if !strings.Contains(err.Error(), "something-new") {
-		t.Errorf("error should name the unexpected status, got %q", err.Error())
+	if ok, _, _ := cloudprovidererrors.IsTerminalError(err); ok {
+		t.Errorf("expected a transient error, got terminal error %v", err)
 	}
 }
 
-func TestIsTaskDoneKnownStatuses(t *testing.T) {
-	testCases := []struct {
-		name       string
-		status     vsphere.ProvisioningStatus
-		expectDone bool
-		expectErr  bool
-	}{
-		{"success", vsphere.ProvisioningStatusSuccess, true, false},
-		{"in progress", vsphere.ProvisioningStatusInProgress, false, false},
-		{"failed", vsphere.ProvisioningStatusFailed, true, true},
-		{"cancelled", vsphere.ProvisioningStatusCancelled, true, true},
-	}
+func TestCreateProvisionRequestFails(t *testing.T) {
+	client := anxsdkfake.NewClient()
+	client.Addresses().ReserveRandomReturns(paging.PagedResponse[ipam.AddressReserveResponseItem]{
+		Data: []ipam.AddressReserveResponseItem{{Identifier: testIPIdentifier, Text: testPublicIPv4}},
+	}, nil)
+	client.Provisioning().ProvisionTemplateReturns(vsphere.ProvisioningResponse{}, errors.New("engine exploded"))
 
-	for _, testCase := range testCases {
-		t.Run(testCase.name, func(t *testing.T) {
-			mux := progressHandler(t, testTaskID, vsphere.ProvisioningProgress{
-				TaskIdentifier: testTaskID,
-				Status:         testCase.status,
-			})
-			p, _, _ := newTestProvider(t, mux)
-			_ = p
+	p, machine, data := newTestProvider(t, client)
+	setMachineSpec(t, machine)
 
-			done, err := isTaskDone(context.Background(), getSDKClient(nil).V1().VSphere().Provisioning(), testTaskID)
-			if gotErr := err != nil; gotErr != testCase.expectErr {
-				t.Errorf("expected error=%v, got %v (%v)", testCase.expectErr, gotErr, err)
-			}
-			if done != testCase.expectDone {
-				t.Errorf("expected done=%v, got %v", testCase.expectDone, done)
-			}
-		})
-	}
-}
-
-func TestProvisionVMReportsProvisioningError(t *testing.T) {
-	mux := http.NewServeMux()
-	mux.HandleFunc("/api/ipam/v1/address/reserve/ip/count.json", func(w http.ResponseWriter, _ *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		if err := json.NewEncoder(w).Encode(map[string]any{
-			"data": []map[string]string{{"identifier": testIPIdentifier, "text": testPublicIPv4}},
-		}); err != nil {
-			t.Errorf("encoding address: %v", err)
-		}
-	})
-	mux.HandleFunc("/api/vsphere/v1/provisioning/vm.json/LOCATION-ID/templates/TEMPLATE-ID", func(w http.ResponseWriter, _ *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(http.StatusInternalServerError)
-		if _, err := w.Write([]byte(`{"error": {"message": "engine exploded"}}`)); err != nil {
-			t.Errorf("writing error body: %v", err)
-		}
-	})
-
-	p, _, data := newTestProvider(t, mux)
-	_ = p
-
-	var updated anxtypes.ProviderStatus
-	data.Update = func(m *clusterv1alpha1.Machine, mods ...cloudprovidertypes.MachineModifier) error {
-		for _, mod := range mods {
-			mod(m)
-		}
-		return json.Unmarshal(m.Status.ProviderStatus.Raw, &updated)
-	}
-
-	sdkClient := getSDKClient(nil)
-	reconcileCtx := hookableReconcileContext("LOCATION-ID", "TEMPLATE-ID", func(r *reconcileContext) {
-		r.ProviderData.Update = data.Update
-	})
-
-	err := provisionVM(context.Background(), reconcileCtx, zap.NewNop().Sugar(), sdkClient)
+	_, err := p.Create(context.Background(), zap.NewNop().Sugar(), machine, data, "userdata")
 	if err == nil {
-		t.Fatal("expected an error when provisioning fails")
+		t.Fatal("expected an error when the provisioning request fails")
 	}
-	if strings.Contains(err.Error(), "<nil>") {
-		t.Errorf("provisioning error was lost, got %q", err.Error())
-	}
-	if !strings.Contains(err.Error(), "500") {
+	if !strings.Contains(err.Error(), "engine exploded") {
 		t.Errorf("error should carry the API failure, got %q", err.Error())
 	}
-	if updated.ProvisioningID != "" {
-		t.Errorf("provisioningID must not be set in case of error")
+	if ok, _, _ := cloudprovidererrors.IsTerminalError(err); !ok {
+		t.Errorf("expected a terminal error, got %v", err)
 	}
 }
 
-// Covers the stuck-cleanup bug: a VM the API no longer knows about means the
-// Machine is deleted, so Cleanup must report done instead of polling an empty
-// deprovisioning task forever.
-func TestCleanupVMAlreadyGone(t *testing.T) {
-	mux := http.NewServeMux()
-	mux.HandleFunc("/api/vsphere/v1/info.json/INSTANCE-ID/info", func(w http.ResponseWriter, _ *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		if err := json.NewEncoder(w).Encode(vsphere.InfoGetResponse{
-			Identifier: testInstanceID,
-			Status:     vsphere.PowerStatePoweredOn,
-		}); err != nil {
-			t.Errorf("encoding info: %v", err)
-		}
-	})
-	mux.HandleFunc("/api/vsphere/v1/provisioning/vm.json/INSTANCE-ID", func(w http.ResponseWriter, _ *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(http.StatusNotFound)
-	})
+func TestGetUsesStoredInstanceID(t *testing.T) {
+	client := anxsdkfake.NewClient()
+	client.Info().GetReturns(&vsphere.InfoGetResponse{
+		Identifier: testInstanceID,
+		Name:       testMachineName,
+		Status:     vsphere.PowerStatePoweredOn,
+	}, nil)
 
-	p, machine, data := newTestProvider(t, mux)
+	p, machine, data := newTestProvider(t, client)
+	setProviderStatus(t, machine, anxtypes.ProviderStatus{InstanceID: testInstanceID})
+
+	inst, err := p.Get(context.Background(), zap.NewNop().Sugar(), machine, data)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if inst.ID() != testInstanceID {
+		t.Errorf("expected instance ID %q, got %q", testInstanceID, inst.ID())
+	}
+	if client.Search().ByNameCallCount() != 0 {
+		t.Error("expected no search when the instance ID is stored in the status")
+	}
+}
+
+func TestGetFallsBackToNameSearch(t *testing.T) {
+	client := anxsdkfake.NewClient()
+	client.Search().ByNameReturns(paging.PagedResponse[vsphere.SearchResult]{
+		Data: []vsphere.SearchResult{{Identifier: testInstanceID, Name: testMachineName}},
+	}, nil)
+	client.Info().GetReturns(&vsphere.InfoGetResponse{
+		Identifier: testInstanceID,
+		Name:       testMachineName,
+		Status:     vsphere.PowerStatePoweredOn,
+	}, nil)
+
+	p, machine, data := newTestProvider(t, client)
+
+	inst, err := p.Get(context.Background(), zap.NewNop().Sugar(), machine, data)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if inst.ID() != testInstanceID {
+		t.Errorf("expected instance ID %q, got %q", testInstanceID, inst.ID())
+	}
+	if client.Search().ByNameCallCount() != 1 {
+		t.Fatalf("expected exactly one search, got %d", client.Search().ByNameCallCount())
+	}
+	args := client.Search().ByNameArgs()
+	if len(args) != 1 {
+		t.Fatalf("expected exactly one search, got %d", len(args))
+	}
+	if pattern := args[0].Arg3.Name; pattern != "%-"+testMachineName {
+		t.Errorf("expected search pattern %q, got %q", "%-"+testMachineName, pattern)
+	}
+
+	// the found instance ID must be persisted back into the status
+	if status := machineStatus(t, data); status.InstanceID != testInstanceID {
+		t.Errorf("expected InstanceID to be persisted, got %q", status.InstanceID)
+	}
+}
+
+func TestGetPersistsFoundInstanceID(t *testing.T) {
+	client := anxsdkfake.NewClient()
+	client.Search().ByNameReturns(paging.PagedResponse[vsphere.SearchResult]{
+		Data: []vsphere.SearchResult{{Identifier: testInstanceID, Name: testMachineName}},
+	}, nil)
+	client.Info().GetReturns(&vsphere.InfoGetResponse{
+		Identifier: testInstanceID,
+		Name:       testMachineName,
+		Status:     vsphere.PowerStatePoweredOn,
+	}, nil)
+
+	p, machine, data := newTestProvider(t, client)
+
+	for i := 0; i < 2; i++ {
+		inst, err := p.Get(context.Background(), zap.NewNop().Sugar(), machine, data)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if inst.ID() != testInstanceID {
+			t.Errorf("expected instance ID %q, got %q", testInstanceID, inst.ID())
+		}
+	}
+
+	// after the first lookup found and persisted the instance ID, later lookups
+	// must use the stored ID instead of searching again
+	if client.Search().ByNameCallCount() != 1 {
+		t.Errorf("expected exactly one search, got %d", client.Search().ByNameCallCount())
+	}
+}
+
+func TestGetNotFound(t *testing.T) {
+	client := anxsdkfake.NewClient()
+	client.Search().ByNameReturns(paging.PagedResponse[vsphere.SearchResult]{}, nil)
+
+	p, machine, data := newTestProvider(t, client)
+
+	_, err := p.Get(context.Background(), zap.NewNop().Sugar(), machine, data)
+	if !cloudprovidererrors.IsNotFound(err) {
+		t.Errorf("expected ErrInstanceNotFound, got %v", err)
+	}
+}
+
+func TestGetStoredIDGone(t *testing.T) {
+	client := anxsdkfake.NewClient()
+	client.Info().GetReturns(nil, &anxsdkcommon.APIError{StatusCode: http.StatusNotFound})
+
+	p, machine, data := newTestProvider(t, client)
+	setProviderStatus(t, machine, anxtypes.ProviderStatus{InstanceID: testInstanceID})
+
+	_, err := p.Get(context.Background(), zap.NewNop().Sugar(), machine, data)
+	if !cloudprovidererrors.IsNotFound(err) {
+		t.Errorf("expected ErrInstanceNotFound, got %v", err)
+	}
+}
+
+func TestCleanupVMNotFound(t *testing.T) {
+	client := anxsdkfake.NewClient()
+	client.Search().ByNameReturns(paging.PagedResponse[vsphere.SearchResult]{}, nil)
+
+	p, machine, data := newTestProvider(t, client)
+
+	deleted, err := p.Cleanup(context.Background(), zap.NewNop().Sugar(), machine, data)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if !deleted {
+		t.Error("expected Cleanup to report the machine as deleted when the VM is gone")
+	}
+}
+
+func TestCleanupVMGoneWithStoredID(t *testing.T) {
+	client := anxsdkfake.NewClient()
+	client.Info().GetReturns(nil, &anxsdkcommon.APIError{StatusCode: http.StatusNotFound})
+
+	p, machine, data := newTestProvider(t, client)
 	setProviderStatus(t, machine, anxtypes.ProviderStatus{InstanceID: testInstanceID})
 
 	deleted, err := p.Cleanup(context.Background(), zap.NewNop().Sugar(), machine, data)
@@ -268,226 +435,84 @@ func TestCleanupVMAlreadyGone(t *testing.T) {
 	}
 }
 
-// A Machine that never got as far as an instance has nothing to deprovision.
-func TestCleanupWithoutInstanceID(t *testing.T) {
-	mux := http.NewServeMux()
-	mux.HandleFunc("/api/vsphere/v1/provisioning/progress.json/PROVISIONING-ID", func(w http.ResponseWriter, _ *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
+func TestCleanupDeprovisionSuccess(t *testing.T) {
+	setFastPolling(t)
 
-		if err := json.NewEncoder(w).Encode(vsphere.ProvisioningProgress{
-			TaskIdentifier: testProvisioningID,
-			Status:         vsphere.ProvisioningStatusFailed,
-			Errors:         []string{"no capacity"},
-		}); err != nil {
-			t.Errorf("encoding progress: %v", err)
-		}
-	})
-
-	p, machine, data := newTestProvider(t, mux)
-	setProviderStatus(t, machine, anxtypes.ProviderStatus{ProvisioningID: testProvisioningID})
-
-	// Get reports the failed provisioning, which Cleanup surfaces.
-	_, err := p.Cleanup(context.Background(), zap.NewNop().Sugar(), machine, data)
-	if err == nil {
-		t.Fatal("expected the failed provisioning to be reported")
-	}
-	if !strings.Contains(err.Error(), "no capacity") {
-		t.Errorf("error should carry the provisioning failure, got %q", err.Error())
-	}
-}
-
-// Covers the unhandled Cancelled status in Get, which previously fell through
-// to an info lookup with an empty instance identifier.
-func TestGetCancelledProvisioning(t *testing.T) {
-	mux := progressHandler(t, testProvisioningID, vsphere.ProvisioningProgress{
-		TaskIdentifier: testProvisioningID,
-		Status:         vsphere.ProvisioningStatusCancelled,
-		Errors:         []string{"cancelled by operator"},
-	})
-
-	p, machine, data := newTestProvider(t, mux)
-	setProviderStatus(t, machine, anxtypes.ProviderStatus{ProvisioningID: testProvisioningID})
-
-	var updated anxtypes.ProviderStatus
-	data.Update = func(m *clusterv1alpha1.Machine, mods ...cloudprovidertypes.MachineModifier) error {
-		for _, mod := range mods {
-			mod(m)
-		}
-		return json.Unmarshal(m.Status.ProviderStatus.Raw, &updated)
-	}
-
-	_, err := p.Get(context.Background(), zap.NewNop().Sugar(), machine, data)
-	if err == nil {
-		t.Fatal("expected an error for a cancelled provisioning task")
-	}
-	if !strings.Contains(err.Error(), "cancelled by operator") {
-		t.Errorf("error should carry the API's reason, got %q", err.Error())
-	}
-
-	// The failed task must not wedge the machine: the ProvisioningID has to be
-	// cleared so the next Get() reports the instance as not found and the
-	// controller provisions a new VM.
-	if updated.ProvisioningID != "" {
-		t.Errorf("expected ProvisioningID to be cleared, got %q", updated.ProvisioningID)
-	}
-	condition := meta.FindStatusCondition(updated.Conditions, ProvisionedType)
-	if condition == nil {
-		t.Fatal("expected a Provisioned condition to be set")
-	}
-	if condition.Status != metav1.ConditionFalse {
-		t.Errorf("expected %s=False, got %s", ProvisionedType, condition.Status)
-	}
-	if condition.Reason != "ProvisioningError" {
-		t.Errorf("expected reason %q, got %q", "ProvisioningError", condition.Reason)
-	}
-}
-
-// A provisioning task that was accepted but then failed must also clear the
-// ProvisioningID so the machine can be re-provisioned instead of being stuck
-// polling the failed task forever.
-func TestGetFailedProvisioningClearsProvisioningID(t *testing.T) {
-	mux := progressHandler(t, testProvisioningID, vsphere.ProvisioningProgress{
-		TaskIdentifier: testProvisioningID,
-		Status:         vsphere.ProvisioningStatusFailed,
-		Errors:         []string{"no capacity"},
-	})
-
-	p, machine, data := newTestProvider(t, mux)
-	setProviderStatus(t, machine, anxtypes.ProviderStatus{ProvisioningID: testProvisioningID})
-
-	var updated anxtypes.ProviderStatus
-	data.Update = func(m *clusterv1alpha1.Machine, mods ...cloudprovidertypes.MachineModifier) error {
-		for _, mod := range mods {
-			mod(m)
-		}
-		return json.Unmarshal(m.Status.ProviderStatus.Raw, &updated)
-	}
-
-	_, err := p.Get(context.Background(), zap.NewNop().Sugar(), machine, data)
-	if err == nil {
-		t.Fatal("expected an error for a failed provisioning task")
-	}
-	if !strings.Contains(err.Error(), "no capacity") {
-		t.Errorf("error should carry the API's reason, got %q", err.Error())
-	}
-	if updated.ProvisioningID != "" {
-		t.Errorf("expected ProvisioningID to be cleared, got %q", updated.ProvisioningID)
-	}
-	condition := meta.FindStatusCondition(updated.Conditions, ProvisionedType)
-	if condition == nil {
-		t.Fatal("expected a Provisioned condition to be set")
-	}
-	if condition.Status != metav1.ConditionFalse {
-		t.Errorf("expected %s=False, got %s", ProvisionedType, condition.Status)
-	}
-	if condition.Reason != "ProvisioningError" {
-		t.Errorf("expected reason %q, got %q", "ProvisioningError", condition.Reason)
-	}
-}
-
-func TestGetUnknownProvisioningStatus(t *testing.T) {
-	mux := progressHandler(t, testProvisioningID, vsphere.ProvisioningProgress{
-		TaskIdentifier: testProvisioningID,
-		Status:         "",
-	})
-
-	p, machine, data := newTestProvider(t, mux)
-	setProviderStatus(t, machine, anxtypes.ProviderStatus{ProvisioningID: testProvisioningID})
-
-	_, err := p.Get(context.Background(), zap.NewNop().Sugar(), machine, data)
-	if err == nil {
-		t.Fatal("expected an error for an unknown provisioning status")
-	}
-}
-
-// Get is what promotes the Provisioned condition to True - provisionVM only
-// records that the request was accepted.
-func TestGetMarksProvisionedOnSuccess(t *testing.T) {
-	mux := progressHandler(t, testProvisioningID, vsphere.ProvisioningProgress{
-		TaskIdentifier: testProvisioningID,
+	client := anxsdkfake.NewClient()
+	client.Info().GetReturns(&vsphere.InfoGetResponse{Identifier: testInstanceID, Status: vsphere.PowerStatePoweredOn}, nil)
+	client.Provisioning().DeprovisionReturns(vsphere.DeprovisioningResponse{Identifier: testTaskID}, nil)
+	client.Provisioning().GetProvisioningProgressReturnsOnCall(0, vsphere.ProvisioningProgress{
+		TaskIdentifier: testTaskID,
+		Status:         vsphere.ProvisioningStatusInProgress,
+	}, nil)
+	client.Provisioning().GetProvisioningProgressReturnsOnCall(1, vsphere.ProvisioningProgress{
+		TaskIdentifier: testTaskID,
 		Status:         vsphere.ProvisioningStatusSuccess,
-		VMIdentifier:   testInstanceID,
-	})
-	mux.HandleFunc("/api/vsphere/v1/info.json/INSTANCE-ID/info", func(w http.ResponseWriter, _ *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		if err := json.NewEncoder(w).Encode(vsphere.InfoGetResponse{
-			Identifier: testInstanceID,
-			Name:       testMachineName,
-			Status:     vsphere.PowerStatePoweredOn,
-		}); err != nil {
-			t.Errorf("encoding info: %v", err)
-		}
-	})
-	mux.HandleFunc("POST /api/core/v1/resource.json/INSTANCE-ID/tags/k8s", func(w http.ResponseWriter, r *http.Request) {})
-	mux.HandleFunc("POST /api/core/v1/resource.json/INSTANCE-ID/tags/k8s-worker", func(w http.ResponseWriter, r *http.Request) {})
-	mux.HandleFunc("POST /api/core/v1/resource.json/INSTANCE-ID/tags/k8s-nodepool:NODEPOOL-ID-NEW-POSITION", func(w http.ResponseWriter, r *http.Request) {})
+	}, nil)
 
-	p, machine, data := newTestProvider(t, mux)
-	setProviderStatus(t, machine, anxtypes.ProviderStatus{ProvisioningID: testProvisioningID})
+	p, machine, data := newTestProvider(t, client)
+	setProviderStatus(t, machine, anxtypes.ProviderStatus{InstanceID: testInstanceID})
 
-	var updated anxtypes.ProviderStatus
-	data.Update = func(m *clusterv1alpha1.Machine, mods ...cloudprovidertypes.MachineModifier) error {
-		for _, mod := range mods {
-			mod(m)
-		}
-		return json.Unmarshal(m.Status.ProviderStatus.Raw, &updated)
-	}
-
-	inst, err := p.Get(context.Background(), zap.NewNop().Sugar(), machine, data)
+	deleted, err := p.Cleanup(context.Background(), zap.NewNop().Sugar(), machine, data)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
-	if inst.ID() != testInstanceID {
-		t.Errorf("expected instance ID %q, got %q", testInstanceID, inst.ID())
+	if !deleted {
+		t.Error("expected Cleanup to report the machine as deleted after deprovisioning finished")
 	}
-	if updated.InstanceID != testInstanceID {
-		t.Errorf("expected the instance ID to be persisted, got %q", updated.InstanceID)
+	if id := client.Provisioning().DeprovisionArgs()[0].Arg2; id != testInstanceID {
+		t.Errorf("expected deprovision of %q, got %q", testInstanceID, id)
 	}
-	testhelper.AssertEquals(t, updated.ProvisioningID, "")
 
-	for _, condition := range updated.Conditions {
-		if condition.Type == ProvisionedType {
-			if condition.Status != metav1.ConditionTrue {
-				t.Errorf("expected %s=True, got %s", ProvisionedType, condition.Status)
-			}
-			return
-		}
+	status := machineStatus(t, data)
+	if status.DeprovisioningStart == nil {
+		t.Error("expected DeprovisioningStart to be written")
 	}
-	t.Errorf("expected a %s condition to be set", ProvisionedType)
+	if status.DeprovisioningID != testTaskID {
+		t.Errorf("expected DeprovisioningID to be persisted, got %q", status.DeprovisioningID)
+	}
 }
 
-// provisionVM must not claim the machine is provisioned before the task ran.
-func TestProvisionVMDoesNotClaimProvisioned(t *testing.T) {
-	mux := http.NewServeMux()
-	mux.HandleFunc("/api/ipam/v1/address/reserve/ip/count.json", func(w http.ResponseWriter, _ *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		if err := json.NewEncoder(w).Encode(map[string]any{
-			"data": []map[string]string{{"identifier": testIPIdentifier, "text": testPublicIPv4}},
-		}); err != nil {
-			t.Errorf("encoding address: %v", err)
-		}
-	})
-	mux.HandleFunc("/api/vsphere/v1/provisioning/vm.json/LOCATION-ID/TEMPLATE-ID", func(http.ResponseWriter, *http.Request) {})
-	mux.HandleFunc("/api/vsphere/v1/provisioning/vm.json/LOCATION-ID/templates/TEMPLATE-ID", func(w http.ResponseWriter, _ *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		if err := json.NewEncoder(w).Encode(vsphere.ProvisioningResponse{TaskIdentifier: testTaskID}); err != nil {
-			t.Errorf("encoding provisioning response: %v", err)
-		}
-	})
+func TestCleanupDeprovisionAlreadyGone(t *testing.T) {
+	client := anxsdkfake.NewClient()
+	client.Info().GetReturns(&vsphere.InfoGetResponse{Identifier: testInstanceID, Status: vsphere.PowerStatePoweredOn}, nil)
+	client.Provisioning().DeprovisionReturns(vsphere.DeprovisioningResponse{}, &anxsdkcommon.APIError{StatusCode: http.StatusNotFound})
 
-	p, _, _ := newTestProvider(t, mux)
-	_ = p
+	p, machine, data := newTestProvider(t, client)
+	setProviderStatus(t, machine, anxtypes.ProviderStatus{InstanceID: testInstanceID})
 
-	sdkClient := getSDKClient(nil)
-	reconcileCtx := hookableReconcileContext("LOCATION-ID", "TEMPLATE-ID", nil)
-
-	if err := provisionVM(context.Background(), reconcileCtx, zap.NewNop().Sugar(), sdkClient); err != nil {
+	deleted, err := p.Cleanup(context.Background(), zap.NewNop().Sugar(), machine, data)
+	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
+	if !deleted {
+		t.Error("expected Cleanup to report the machine as deleted when deprovisioning returns 404")
+	}
+}
 
-	for _, condition := range reconcileCtx.Status.Conditions {
-		if condition.Type == ProvisionedType && condition.Status == metav1.ConditionTrue {
-			t.Error("provisionVM must not report Provisioned=True before the task completed")
-		}
+func TestCleanupDeprovisionFailed(t *testing.T) {
+	setFastPolling(t)
+
+	client := anxsdkfake.NewClient()
+	client.Info().GetReturns(&vsphere.InfoGetResponse{Identifier: testInstanceID, Status: vsphere.PowerStatePoweredOn}, nil)
+	client.Provisioning().DeprovisionReturns(vsphere.DeprovisioningResponse{Identifier: testTaskID}, nil)
+	client.Provisioning().GetProvisioningProgressReturns(vsphere.ProvisioningProgress{
+		TaskIdentifier: testTaskID,
+		Status:         vsphere.ProvisioningStatusFailed,
+		Errors:         []string{"could not delete"},
+	}, nil)
+
+	p, machine, data := newTestProvider(t, client)
+	setProviderStatus(t, machine, anxtypes.ProviderStatus{InstanceID: testInstanceID})
+
+	deleted, err := p.Cleanup(context.Background(), zap.NewNop().Sugar(), machine, data)
+	if err == nil {
+		t.Fatal("expected a failed deprovisioning task to be reported")
+	}
+	if deleted {
+		t.Error("expected Cleanup to not report the machine as deleted")
+	}
+	if !strings.Contains(err.Error(), "could not delete") {
+		t.Errorf("error should carry the API's reason, got %q", err.Error())
 	}
 }
