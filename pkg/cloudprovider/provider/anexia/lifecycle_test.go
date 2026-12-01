@@ -33,6 +33,7 @@ import (
 	"go.uber.org/zap"
 
 	cloudprovidererrors "k8c.io/machine-controller/pkg/cloudprovider/errors"
+	cloudprovidertypes "k8c.io/machine-controller/pkg/cloudprovider/types"
 	clusterv1alpha1 "k8c.io/machine-controller/sdk/apis/cluster/v1alpha1"
 	anxtypes "k8c.io/machine-controller/sdk/cloudprovider/anexia"
 
@@ -106,6 +107,9 @@ func TestCreateProvisionsVM(t *testing.T) {
 	}
 	if status.ProvisioningDone == nil {
 		t.Error("expected ProvisioningDone to be written")
+	}
+	if !status.EngineTagged {
+		t.Error("expected VMTagged to be written after tagging")
 	}
 
 	// the machine must be tagged in the engine
@@ -284,8 +288,31 @@ func TestCreateProvisionRequestFails(t *testing.T) {
 	if !strings.Contains(err.Error(), "engine exploded") {
 		t.Errorf("error should carry the API failure, got %q", err.Error())
 	}
+	// a transient provisioning request failure must be retryable, not terminal
+	if ok, _, _ := cloudprovidererrors.IsTerminalError(err); ok {
+		t.Errorf("expected a transient error, got terminal error %v", err)
+	}
+}
+
+func TestCreateProvisionRequestInvalidCredentials(t *testing.T) {
+	client := anxsdkfake.NewClient()
+	client.Addresses().ReserveRandomReturns(paging.PagedResponse[ipam.AddressReserveResponseItem]{
+		Data: []ipam.AddressReserveResponseItem{{Identifier: testIPIdentifier, Text: testPublicIPv4}},
+	}, nil)
+	client.Provisioning().ProvisionTemplateReturns(vsphere.ProvisioningResponse{}, &anxsdkcommon.APIError{StatusCode: http.StatusForbidden})
+
+	p, machine, data := newTestProvider(t, client)
+	setMachineSpec(t, machine)
+
+	_, err := p.Create(context.Background(), zap.NewNop().Sugar(), machine, data, "userdata")
+	if err == nil {
+		t.Fatal("expected an error when the provisioning request is rejected")
+	}
 	if ok, _, _ := cloudprovidererrors.IsTerminalError(err); !ok {
-		t.Errorf("expected a terminal error, got %v", err)
+		t.Fatalf("expected a terminal error, got %v", err)
+	}
+	if !strings.Contains(err.Error(), "invalid credentials") {
+		t.Errorf("expected the invalid-credentials message, got %q", err.Error())
 	}
 }
 
@@ -514,5 +541,137 @@ func TestCleanupDeprovisionFailed(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "could not delete") {
 		t.Errorf("error should carry the API's reason, got %q", err.Error())
+	}
+}
+
+func TestGetSearchReturnsMultipleVMs(t *testing.T) {
+	client := anxsdkfake.NewClient()
+	client.Search().ByNameReturns(paging.PagedResponse[vsphere.SearchResult]{
+		Data: []vsphere.SearchResult{
+			{Identifier: testInstanceID, Name: testMachineName},
+			{Identifier: "OTHER-INSTANCE", Name: "other-" + testMachineName},
+		},
+	}, nil)
+
+	p, machine, data := newTestProvider(t, client)
+
+	_, err := p.Get(context.Background(), zap.NewNop().Sugar(), machine, data)
+	if err == nil {
+		t.Fatal("expected an error when the name search matches multiple VMs")
+	}
+	if !strings.Contains(err.Error(), "expected exactly one") {
+		t.Errorf("expected the multi-match error, got %q", err.Error())
+	}
+}
+
+func TestCreateInfoGetFailsAfterProvision(t *testing.T) {
+	setFastPolling(t)
+
+	client := anxsdkfake.NewClient()
+	client.Addresses().ReserveRandomReturns(paging.PagedResponse[ipam.AddressReserveResponseItem]{
+		Data: []ipam.AddressReserveResponseItem{{Identifier: testIPIdentifier, Text: testPublicIPv4}},
+	}, nil)
+	client.Provisioning().ProvisionTemplateReturns(vsphere.ProvisioningResponse{TaskIdentifier: testTaskID}, nil)
+	client.Provisioning().GetProvisioningProgressReturns(vsphere.ProvisioningProgress{
+		TaskIdentifier: testTaskID,
+		Status:         vsphere.ProvisioningStatusSuccess,
+		VMIdentifier:   testInstanceID,
+	}, nil)
+	client.Resources().AssignTagReturns(nil)
+	// first Info().Get fails (VM not yet visible), then it succeeds
+	client.Info().GetReturnsOnCall(0, &vsphere.InfoGetResponse{}, errors.New("vm not visible yet"))
+	client.Info().GetReturnsOnCall(1, &vsphere.InfoGetResponse{
+		Identifier: testInstanceID,
+		Name:       testMachineName,
+		Status:     vsphere.PowerStatePoweredOn,
+	}, nil)
+
+	p, machine, data := newTestProvider(t, client)
+	setMachineSpec(t, machine)
+
+	log := zap.NewNop().Sugar()
+
+	// the transient Info().Get failure makes Create return an error...
+	_, err := p.Create(context.Background(), log, machine, data, "userdata")
+	if err == nil {
+		t.Fatal("expected an error when Info().Get fails after provisioning")
+	}
+	if ok, _, _ := cloudprovidererrors.IsTerminalError(err); ok {
+		t.Errorf("expected a transient error, got terminal error %v", err)
+	}
+
+	// ...but the InstanceID and VMTagged are already persisted, so a retry
+	// adopts the VM instead of provisioning a second one
+	status := machineStatus(t, data)
+	if status.InstanceID != testInstanceID {
+		t.Errorf("expected InstanceID to be persisted, got %q", status.InstanceID)
+	}
+	if !status.EngineTagged {
+		t.Error("expected VMTagged to be persisted")
+	}
+
+	// the updater re-fetched the machine from the fake client, wiping the spec
+	setMachineSpec(t, machine)
+
+	inst, err := p.Create(context.Background(), log, machine, data, "userdata")
+	if err != nil {
+		t.Fatalf("expected the retry to adopt the VM, got error: %v", err)
+	}
+	if inst.ID() != testInstanceID {
+		t.Errorf("expected the adopted instance ID %q, got %q", testInstanceID, inst.ID())
+	}
+	if client.Provisioning().ProvisionTemplateCallCount() != 1 {
+		t.Errorf("expected exactly one provisioning request, got %d", client.Provisioning().ProvisionTemplateCallCount())
+	}
+}
+
+func TestProvisionVMStatusUpdateFailure(t *testing.T) {
+	client := anxsdkfake.NewClient()
+	client.Addresses().ReserveRandomReturns(paging.PagedResponse[ipam.AddressReserveResponseItem]{
+		Data: []ipam.AddressReserveResponseItem{{Identifier: testIPIdentifier, Text: testPublicIPv4}},
+	}, nil)
+	client.Provisioning().ProvisionTemplateReturns(vsphere.ProvisioningResponse{}, errors.New("engine exploded"))
+
+	rc := hookableReconcileContext("LOCATION-ID", "TEMPLATE-ID", func(rc *reconcileContext) {
+		rc.ProviderData.Update = func(*clusterv1alpha1.Machine, ...cloudprovidertypes.MachineModifier) error {
+			return errors.New("status update failed")
+		}
+	})
+
+	_, err := provisionVM(context.Background(), rc, zap.NewNop().Sugar(), client)
+	if err == nil {
+		t.Fatal("expected an error")
+	}
+	if !strings.Contains(err.Error(), "status update failed") {
+		t.Errorf("expected the status update error to be joined, got %q", err.Error())
+	}
+	if !strings.Contains(err.Error(), "engine exploded") {
+		t.Errorf("expected the provisioning error to be joined, got %q", err.Error())
+	}
+}
+
+func TestCleanupDeprovisionTimeout(t *testing.T) {
+	setFastPolling(t)
+
+	client := anxsdkfake.NewClient()
+	client.Info().GetReturns(&vsphere.InfoGetResponse{Identifier: testInstanceID, Status: vsphere.PowerStatePoweredOn}, nil)
+	client.Provisioning().DeprovisionReturns(vsphere.DeprovisioningResponse{Identifier: testTaskID}, nil)
+	client.Provisioning().GetProvisioningProgressReturns(vsphere.ProvisioningProgress{
+		TaskIdentifier: testTaskID,
+		Status:         vsphere.ProvisioningStatusInProgress,
+	}, nil)
+
+	p, machine, data := newTestProvider(t, client)
+	setProviderStatus(t, machine, anxtypes.ProviderStatus{InstanceID: testInstanceID})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+
+	deleted, err := p.Cleanup(ctx, zap.NewNop().Sugar(), machine, data)
+	if err == nil {
+		t.Fatal("expected a timeout error while waiting for deprovisioning")
+	}
+	if deleted {
+		t.Error("expected Cleanup to not report the machine as deleted on timeout")
 	}
 }

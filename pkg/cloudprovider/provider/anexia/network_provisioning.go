@@ -39,7 +39,7 @@ func networkInterfacesForProvisioning(ctx context.Context, reconcileContext reco
 		for prefixIndex, prefix := range network.Prefixes {
 			reservedIP, err := getIPAddress(ctx, reconcileContext, log, &network, prefix, addressAPI)
 			if err != nil {
-				return nil, newError(common.CreateMachineError, "failed to reserve IP: %v", err)
+				return nil, err
 			}
 
 			addresses[prefixIndex] = reservedIP
@@ -90,7 +90,7 @@ func getIPAddress(ctx context.Context, reconcileContext reconcileContext, log *z
 		Count:              1,
 	})
 	if err != nil {
-		return "", newError(common.InvalidConfigurationMachineError, "failed to reserve an ip address: %v", err)
+		return "", wrapRequestError(err, "failed to reserve an ip address")
 	}
 
 	if len(res.Data) < 1 {

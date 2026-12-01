@@ -95,16 +95,13 @@ func (p *provider) Create(ctx context.Context, log *zap.SugaredLogger, machine *
 	sdkClient := getSDKClient(&machine.Name)
 
 	// A VM with this hostname may already exist (e.g. an interrupted previous
-	// provisioning attempt left it behind) - adopt it instead of provisioning a
-	// duplicate. The engine reserves the hostname before the VM is searchable,
-	// so this only catches VMs that are already visible.
-	results, err := sdkClient.V1().VSphere().Search().ByName(ctx, paging.DefaultParams(), vsphere.SearchByNameParams{Name: "%-" + machine.Name})
-	if err != nil {
-		return nil, wrapAnexiaError(err, "failed to search for VM by name")
-	}
-	if len(results.Data) > 0 {
-		// adopt the existing VM (get() also writes the found InstanceID back)
-		return p.get(ctx, log, machine, data)
+	// provisioning attempt left it behind) - get() finds it by instance ID or
+	// by name and adopts it instead of provisioning a duplicate. When no VM is
+	// found, ErrInstanceNotFound is returned and we provision a fresh one.
+	if inst, err := p.get(ctx, log, machine, data); err == nil {
+		return inst, nil
+	} else if !cloudprovidererrors.IsNotFound(err) {
+		return nil, err
 	}
 
 	// make sure status is reflected in Machine Object
@@ -119,13 +116,14 @@ func (p *provider) Create(ctx context.Context, log *zap.SugaredLogger, machine *
 		return nil, wrapAnexiaError(err, "failed waiting for vm provisioning")
 	}
 
-	// first tag the machine, then assign
-	// A tagging failure is non-fatal: the VM is already provisioned and the
-	// machine can join the cluster. In the previous state-machine design this
-	// was retried by Get(); here Create() is not re-invoked once the VM exists,
-	// so a transient failure would otherwise be silently swallowed anyway.
+	// Tagging is best-effort here: the VM is already provisioned and the
+	// machine can join the cluster. A failure is not fatal and leaves
+	// VMTagged false, so get() re-applies the idempotent tags on a later
+	// reconcile.
 	if err := p.tagMachineInEngine(ctx, sdkClient, instanceID, machine, data.Client); err != nil {
 		log.Warnw("failed to tag VM in engine, continuing", "machine", machine.Name, "instanceID", instanceID, "error", err)
+	} else {
+		status.EngineTagged = true
 	}
 
 	status.InstanceID = instanceID
@@ -162,17 +160,9 @@ func provisionVM(ctx context.Context, reconcileContext reconcileContext, log *za
 		MemoryMB:           new(config.Memory),
 		CPUs:               new(config.CPUs),
 		DiskGB:             new(config.DiskSize),
-		DiskType:           new(defaultDiskType),
-		CPUPerformanceType: new(defaultCPUPerformanceType),
+		DiskType:           new(vsphere.DiskType(config.DiskPerformanceType)),
+		CPUPerformanceType: new(vsphere.CPUPerformanceType(config.CPUPerformanceType)),
 		Network:            networkInterfaces,
-	}
-
-	if config.CPUPerformanceType != "" {
-		request.CPUPerformanceType = new(vsphere.CPUPerformanceType(config.CPUPerformanceType))
-	}
-
-	if config.DiskPerformanceType != "" {
-		request.DiskType = new(vsphere.DiskType(config.DiskPerformanceType))
 	}
 
 	if config.AvailabilityZone != "" {
@@ -221,7 +211,7 @@ func provisionVM(ctx context.Context, reconcileContext reconcileContext, log *za
 		// errors.Join (not kerrors.NewAggregate) so that errors.As still
 		// finds the TerminalError - aggregate implements Is but not As.
 		return "", errors.Join(
-			newError(common.CreateMachineError, "instance provisioning failed: %v", provisionErr),
+			wrapRequestError(provisionErr, "instance provisioning failed"),
 			updateMachineStatus(reconcileContext.Machine, *status, reconcileContext.ProviderData.Update),
 		)
 	}
@@ -230,8 +220,8 @@ func provisionVM(ctx context.Context, reconcileContext reconcileContext, log *za
 	now := metav1.Now()
 	status.ProvisioningStart = &now
 
-	// persist the reserved IPs and the provisioning task before blocking on it,
-	// so a controller restart can still find the VM by name
+	// persist the provisioning task before blocking on it, so a controller
+	// restart does not lose track of the in-flight provisioning
 	if err := updateMachineStatus(reconcileContext.Machine, *status, reconcileContext.ProviderData.Update); err != nil {
 		return "", err
 	}
@@ -400,10 +390,9 @@ func (p *provider) Get(ctx context.Context, log *zap.SugaredLogger, machine *clu
 
 // get looks up the instance belonging to the given machine. It prefers the
 // instance ID stored in the machine status and falls back to searching the
-// engine by the machine name (the engine can always find a VM by its name,
-// which covers machines that are still provisioning). When the VM is found by
-// name the instance ID is persisted back into the status so later lookups can
-// use it directly.
+// engine by the machine name. When the VM is found by name the instance ID is
+// persisted back into the status so later lookups can use it directly. It also
+// (re-)applies the engine tags while the machine is not yet marked VMTagged.
 func (p *provider) get(ctx context.Context, log *zap.SugaredLogger, machine *clusterv1alpha1.Machine, data *cloudprovidertypes.ProviderData) (*anexiaInstance, error) {
 	sdkClient := getSDKClient(&machine.Name)
 
@@ -436,6 +425,19 @@ func (p *provider) get(ctx context.Context, log *zap.SugaredLogger, machine *clu
 			return nil, cloudprovidererrors.ErrInstanceNotFound
 		}
 		return nil, wrapAnexiaError(err, "failed getting machine info")
+	}
+
+	if !status.EngineTagged {
+		// Tagging is idempotent, so retry it here until it sticks. This also
+		// covers VMs that were adopted or whose Create-time tagging failed.
+		if err := p.tagMachineInEngine(ctx, sdkClient, identifier, machine, data.Client); err != nil {
+			log.Warnw("failed to tag VM in engine, continuing", "machine", machine.Name, "instanceID", identifier, "error", err)
+		} else {
+			status.EngineTagged = true
+			if err := updateMachineStatus(machine, status, data.Update); err != nil {
+				log.Errorw("failed to persist VMTagged in status", "machine", machine.Name, "instanceID", identifier, "error", err)
+			}
+		}
 	}
 
 	return &anexiaInstance{info: info}, nil
@@ -518,7 +520,7 @@ func (p *provider) Cleanup(ctx context.Context, log *zap.SugaredLogger, machine 
 		if anxsdkcommon.IsNotFoundError(err) {
 			return true, nil
 		}
-		return false, newError(common.DeleteMachineError, "failed to delete machine: %v", err)
+		return false, wrapRequestError(err, "failed to delete machine")
 	}
 	status.DeprovisioningID = response.Identifier
 
@@ -634,6 +636,32 @@ func wrapAnexiaError(err error, msg string) error {
 
 		if sdkError.StatusCode == http.StatusNotFound {
 			return cloudprovidererrors.ErrInstanceNotFound
+		}
+	}
+
+	return fmt.Errorf("%s: %w", msg, err)
+}
+
+// wrapRequestError classifies errors from the provisioning/deprovisioning
+// requests and IP reservation. Unlike wrapAnexiaError, a 404 here means a
+// configuration problem (e.g. template or location not found), not a missing
+// instance. 401/403 -> invalid credentials (terminal), 404 -> invalid
+// configuration (terminal), anything else stays transient so the
+// machine-controller can retry the operation.
+func wrapRequestError(err error, msg string) error {
+	if sdkError, ok := errors.AsType[*anxsdkcommon.APIError](err); ok {
+		if sdkError.StatusCode == http.StatusForbidden || sdkError.StatusCode == http.StatusUnauthorized {
+			return cloudprovidererrors.TerminalError{
+				Reason:  common.InvalidConfigurationMachineError,
+				Message: invalidCredentialsMessage,
+			}
+		}
+
+		if sdkError.StatusCode == http.StatusNotFound {
+			return cloudprovidererrors.TerminalError{
+				Reason:  common.InvalidConfigurationMachineError,
+				Message: fmt.Sprintf("%s: %v", msg, err),
+			}
 		}
 	}
 

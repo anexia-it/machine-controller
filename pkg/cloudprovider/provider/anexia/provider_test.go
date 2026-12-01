@@ -108,10 +108,8 @@ func TestAnexiaProvider(t *testing.T) {
 			},
 			{
 				ReconcileContext: hookableReconcileContext("LOCATION-ID", "ADDITIONAL-DISKS", func(rc *reconcileContext) {
-					rc.Config.Disks = append(rc.Config.Disks, resolvedDisk{
-						RawDisk: anxtypes.RawDisk{
-							Size: 10,
-						},
+					rc.Config.Disks = append(rc.Config.Disks, anxtypes.RawDisk{
+						Size:            10,
 						PerformanceType: "STD1",
 					})
 				}),
@@ -550,6 +548,56 @@ func Test_wrapAnexiaError(t *testing.T) {
 		err = wrapAnexiaError(err, "foo")
 		if ok, _, _ := cloudprovidererrors.IsTerminalError(err); ok {
 			t.Errorf("unexpected error %#v, expected no TerminalError", err)
+		}
+	})
+}
+
+func TestGetIPAddressErrors(t *testing.T) {
+	log := zap.NewNop().Sugar()
+	reconcileCtx := reconcileContext{Config: resolvedConfig{LocationID: "LOCATION-ID"}}
+
+	t.Run("transient error stays transient", func(t *testing.T) {
+		client := anxsdkfake.NewClient()
+		client.Addresses().ReserveRandomReturns(paging.PagedResponse[ipam.AddressReserveResponseItem]{}, errors.New("ipam down"))
+
+		_, err := getIPAddress(context.Background(), reconcileCtx, log, &resolvedNetwork{VlanID: "VLAN-ID"}, "Prefix-ID", client.Addresses())
+		if err == nil {
+			t.Fatal("expected an error")
+		}
+		if ok, _, _ := cloudprovidererrors.IsTerminalError(err); ok {
+			t.Errorf("expected a transient error, got terminal error %v", err)
+		}
+	})
+
+	t.Run("forbidden maps to invalid credentials", func(t *testing.T) {
+		client := anxsdkfake.NewClient()
+		client.Addresses().ReserveRandomReturns(paging.PagedResponse[ipam.AddressReserveResponseItem]{}, &anxsdkcommon.APIError{StatusCode: http.StatusForbidden})
+
+		_, err := getIPAddress(context.Background(), reconcileCtx, log, &resolvedNetwork{VlanID: "VLAN-ID"}, "Prefix-ID", client.Addresses())
+		if err == nil {
+			t.Fatal("expected an error")
+		}
+		if ok, _, _ := cloudprovidererrors.IsTerminalError(err); !ok {
+			t.Fatalf("expected a terminal error, got %v", err)
+		}
+		if !strings.Contains(err.Error(), "invalid credentials") {
+			t.Errorf("expected the invalid-credentials message, got %q", err.Error())
+		}
+	})
+
+	t.Run("no address available is terminal", func(t *testing.T) {
+		client := anxsdkfake.NewClient()
+		client.Addresses().ReserveRandomReturns(paging.PagedResponse[ipam.AddressReserveResponseItem]{}, nil)
+
+		_, err := getIPAddress(context.Background(), reconcileCtx, log, &resolvedNetwork{VlanID: "VLAN-ID"}, "Prefix-ID", client.Addresses())
+		if err == nil {
+			t.Fatal("expected an error")
+		}
+		if ok, _, _ := cloudprovidererrors.IsTerminalError(err); !ok {
+			t.Errorf("expected a terminal error, got %v", err)
+		}
+		if !strings.Contains(err.Error(), "no ip address is available") {
+			t.Errorf("expected the insufficient-resources message, got %q", err.Error())
 		}
 	})
 }

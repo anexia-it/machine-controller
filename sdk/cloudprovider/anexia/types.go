@@ -112,7 +112,13 @@ type RawConfig struct {
 }
 
 type ProviderStatus struct {
+	// InstanceID is the identifier of the machine in the Engine
 	InstanceID string `json:"instanceID"`
+
+	// EngineTagged records whether the engine tags were successfully applied. get() reads it to avoid
+	// re-tagging on every reconcile: a missing or false value simply means the
+	// idempotent tags are applied again.
+	EngineTagged bool `json:"engineTagged,omitempty"`
 
 	// The following fields are written for debugging purposes only and must
 	// never be read to drive any logic.

@@ -26,13 +26,6 @@ import (
 	anxtypes "k8c.io/machine-controller/sdk/cloudprovider/anexia"
 )
 
-// resolvedDisk contains the resolved values from types.RawDisk.
-type resolvedDisk struct {
-	anxtypes.RawDisk
-
-	PerformanceType string
-}
-
 // resolvedNetwork contains the resolved values from types.RawNetwork.
 type resolvedNetwork struct {
 	VlanID string
@@ -50,7 +43,7 @@ type resolvedConfig struct {
 	LocationID string
 	TemplateID string
 
-	Disks               []resolvedDisk
+	Disks               []anxtypes.RawDisk
 	Networks            []resolvedNetwork
 	SSHPublicKeys       []string
 	CPUs                int
@@ -107,19 +100,6 @@ func resolveBandwidthLimitConfig(config anxtypes.RawNetwork) (int, error) {
 	}
 }
 
-func resolveDiskConfig(_ *zap.SugaredLogger, config anxtypes.RawConfig) (*[]resolvedDisk, error) {
-	ret := make([]resolvedDisk, len(config.Disks))
-
-	for idx, disk := range config.Disks {
-		ret[idx] = resolvedDisk{
-			RawDisk:         disk,
-			PerformanceType: disk.PerformanceType,
-		}
-	}
-
-	return &ret, nil
-}
-
 func resolveConfig(ctx context.Context, log *zap.SugaredLogger, config anxtypes.RawConfig) (*resolvedConfig, error) {
 	ret := resolvedConfig{
 		LocationID:          config.LocationID,
@@ -130,6 +110,7 @@ func resolveConfig(ctx context.Context, log *zap.SugaredLogger, config anxtypes.
 		DiskPerformanceType: config.DiskPerformanceType,
 		Memory:              config.Memory,
 		AvailabilityZone:    config.AvailabilityZone,
+		Disks:               config.Disks,
 	}
 
 	if ret.DiskPerformanceType == "" {
@@ -140,19 +121,13 @@ func resolveConfig(ctx context.Context, log *zap.SugaredLogger, config anxtypes.
 		ret.CPUPerformanceType = string(defaultCPUPerformanceType)
 	}
 
-	diskConfig, err := resolveDiskConfig(log, config)
-	if err != nil {
-		return nil, fmt.Errorf("failed to resolve disk config: %w", err)
-	}
-	ret.Disks = *diskConfig
-
 	networkConfig, err := resolveNetworkConfig(log, config)
 	if err != nil {
 		return nil, fmt.Errorf("failed to resolve network config: %w", err)
 	}
 	ret.Networks = *networkConfig
 
-	// when "templateID" is not set, we expect "template" to be
+	// when "templateID" is not set, expect "template" to be set and resolve it
 	if ret.TemplateID == "" {
 		provisioningClient := getSDKClient(nil).V1().VSphere().Provisioning()
 
