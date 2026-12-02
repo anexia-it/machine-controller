@@ -138,7 +138,7 @@ func (p *provider) Create(ctx context.Context, log *zap.SugaredLogger, machine *
 		return nil, wrapAnexiaError(err, "failed getting machine info")
 	}
 
-	return &anexiaInstance{info: info}, nil
+	return &anexiaInstance{info: &info}, nil
 }
 
 // provisionVM reserves the required IPs, sends the provisioning request and
@@ -440,7 +440,7 @@ func (p *provider) get(ctx context.Context, log *zap.SugaredLogger, machine *clu
 		}
 	}
 
-	return &anexiaInstance{info: info}, nil
+	return &anexiaInstance{info: &info}, nil
 }
 
 func (p *provider) tagMachineInEngine(ctx context.Context, sdkClient anxsdk.ClientAPI, instanceID string, machine *clusterv1alpha1.Machine, kubeClient ctrlruntimeclient.Client) error {

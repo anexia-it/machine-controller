@@ -168,7 +168,7 @@ func TestRegressionOldStatusGet(t *testing.T) {
 	for _, tc := range oldStatusCases {
 		t.Run(tc.name, func(t *testing.T) {
 			client := anxsdkfake.NewClient()
-			client.Info().GetReturns(&vsphere.InfoGetResponse{
+			client.Info().GetReturns(vsphere.InfoGetResponse{
 				Identifier: tc.instanceID,
 				Name:       testMachineName,
 				Status:     vsphere.PowerStatePoweredOn,
@@ -198,7 +198,7 @@ func TestRegressionOldStatusCleanup(t *testing.T) {
 	for _, tc := range oldStatusCases {
 		t.Run(tc.name, func(t *testing.T) {
 			client := anxsdkfake.NewClient()
-			client.Info().GetReturns(&vsphere.InfoGetResponse{
+			client.Info().GetReturns(vsphere.InfoGetResponse{
 				Identifier: tc.instanceID,
 				Status:     vsphere.PowerStatePoweredOn,
 			}, nil)
@@ -229,7 +229,7 @@ func TestRegressionOldStatusCreateAdopts(t *testing.T) {
 	tc := oldStatusCases[0]
 
 	client := anxsdkfake.NewClient()
-	client.Info().GetReturns(&vsphere.InfoGetResponse{
+	client.Info().GetReturns(vsphere.InfoGetResponse{
 		Identifier: tc.instanceID,
 		Name:       testMachineName,
 		Status:     vsphere.PowerStatePoweredOn,
@@ -258,9 +258,9 @@ func TestRegressionOldStatusCreateRecovers(t *testing.T) {
 
 	client := anxsdkfake.NewClient()
 	// the VM the old status points to is gone (out-of-band delete)
-	client.Info().GetReturnsOnCall(0, &vsphere.InfoGetResponse{}, &anxsdkcommon.APIError{StatusCode: 404})
+	client.Info().GetReturnsOnCall(0, vsphere.InfoGetResponse{}, &anxsdkcommon.APIError{StatusCode: 404})
 	// after provisioning, Create fetches the fresh VM
-	client.Info().GetReturnsOnCall(1, &vsphere.InfoGetResponse{
+	client.Info().GetReturnsOnCall(1, vsphere.InfoGetResponse{
 		Identifier: testInstanceID,
 		Name:       testMachineName,
 		Status:     vsphere.PowerStatePoweredOn,
@@ -318,7 +318,7 @@ func TestRegressionOldStatusInferred(t *testing.T) {
 		client.Search().ByNameReturns(paging.PagedResponse[vsphere.SearchResult]{
 			Data: []vsphere.SearchResult{{Identifier: testInstanceID, Name: testMachineName}},
 		}, nil)
-		client.Info().GetReturns(&vsphere.InfoGetResponse{
+		client.Info().GetReturns(vsphere.InfoGetResponse{
 			Identifier: testInstanceID,
 			Name:       testMachineName,
 			Status:     vsphere.PowerStatePoweredOn,

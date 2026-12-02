@@ -68,7 +68,7 @@ func TestCreateProvisionsVM(t *testing.T) {
 		VMIdentifier:   testInstanceID,
 	}, nil)
 	client.Resources().AssignTagReturns(nil)
-	client.Info().GetReturns(&vsphere.InfoGetResponse{
+	client.Info().GetReturns(vsphere.InfoGetResponse{
 		Identifier: testInstanceID,
 		Name:       testMachineName,
 		Status:     vsphere.PowerStatePoweredOn,
@@ -123,7 +123,7 @@ func TestCreateAdoptsExistingVM(t *testing.T) {
 	client.Search().ByNameReturns(paging.PagedResponse[vsphere.SearchResult]{
 		Data: []vsphere.SearchResult{{Identifier: testInstanceID, Name: testMachineName}},
 	}, nil)
-	client.Info().GetReturns(&vsphere.InfoGetResponse{
+	client.Info().GetReturns(vsphere.InfoGetResponse{
 		Identifier: testInstanceID,
 		Name:       testMachineName,
 		Status:     vsphere.PowerStatePoweredOn,
@@ -318,7 +318,7 @@ func TestCreateProvisionRequestInvalidCredentials(t *testing.T) {
 
 func TestGetUsesStoredInstanceID(t *testing.T) {
 	client := anxsdkfake.NewClient()
-	client.Info().GetReturns(&vsphere.InfoGetResponse{
+	client.Info().GetReturns(vsphere.InfoGetResponse{
 		Identifier: testInstanceID,
 		Name:       testMachineName,
 		Status:     vsphere.PowerStatePoweredOn,
@@ -344,7 +344,7 @@ func TestGetFallsBackToNameSearch(t *testing.T) {
 	client.Search().ByNameReturns(paging.PagedResponse[vsphere.SearchResult]{
 		Data: []vsphere.SearchResult{{Identifier: testInstanceID, Name: testMachineName}},
 	}, nil)
-	client.Info().GetReturns(&vsphere.InfoGetResponse{
+	client.Info().GetReturns(vsphere.InfoGetResponse{
 		Identifier: testInstanceID,
 		Name:       testMachineName,
 		Status:     vsphere.PowerStatePoweredOn,
@@ -381,7 +381,7 @@ func TestGetPersistsFoundInstanceID(t *testing.T) {
 	client.Search().ByNameReturns(paging.PagedResponse[vsphere.SearchResult]{
 		Data: []vsphere.SearchResult{{Identifier: testInstanceID, Name: testMachineName}},
 	}, nil)
-	client.Info().GetReturns(&vsphere.InfoGetResponse{
+	client.Info().GetReturns(vsphere.InfoGetResponse{
 		Identifier: testInstanceID,
 		Name:       testMachineName,
 		Status:     vsphere.PowerStatePoweredOn,
@@ -420,7 +420,7 @@ func TestGetNotFound(t *testing.T) {
 
 func TestGetStoredIDGone(t *testing.T) {
 	client := anxsdkfake.NewClient()
-	client.Info().GetReturns(nil, &anxsdkcommon.APIError{StatusCode: http.StatusNotFound})
+	client.Info().GetReturns(vsphere.InfoGetResponse{}, &anxsdkcommon.APIError{StatusCode: http.StatusNotFound})
 
 	p, machine, data := newTestProvider(t, client)
 	setProviderStatus(t, machine, anxtypes.ProviderStatus{InstanceID: testInstanceID})
@@ -448,7 +448,7 @@ func TestCleanupVMNotFound(t *testing.T) {
 
 func TestCleanupVMGoneWithStoredID(t *testing.T) {
 	client := anxsdkfake.NewClient()
-	client.Info().GetReturns(nil, &anxsdkcommon.APIError{StatusCode: http.StatusNotFound})
+	client.Info().GetReturns(vsphere.InfoGetResponse{}, &anxsdkcommon.APIError{StatusCode: http.StatusNotFound})
 
 	p, machine, data := newTestProvider(t, client)
 	setProviderStatus(t, machine, anxtypes.ProviderStatus{InstanceID: testInstanceID})
@@ -466,7 +466,7 @@ func TestCleanupDeprovisionSuccess(t *testing.T) {
 	setFastPolling(t)
 
 	client := anxsdkfake.NewClient()
-	client.Info().GetReturns(&vsphere.InfoGetResponse{Identifier: testInstanceID, Status: vsphere.PowerStatePoweredOn}, nil)
+	client.Info().GetReturns(vsphere.InfoGetResponse{Identifier: testInstanceID, Status: vsphere.PowerStatePoweredOn}, nil)
 	client.Provisioning().DeprovisionReturns(vsphere.DeprovisioningResponse{Identifier: testTaskID}, nil)
 	client.Provisioning().GetProvisioningProgressReturnsOnCall(0, vsphere.ProvisioningProgress{
 		TaskIdentifier: testTaskID,
@@ -502,7 +502,7 @@ func TestCleanupDeprovisionSuccess(t *testing.T) {
 
 func TestCleanupDeprovisionAlreadyGone(t *testing.T) {
 	client := anxsdkfake.NewClient()
-	client.Info().GetReturns(&vsphere.InfoGetResponse{Identifier: testInstanceID, Status: vsphere.PowerStatePoweredOn}, nil)
+	client.Info().GetReturns(vsphere.InfoGetResponse{Identifier: testInstanceID, Status: vsphere.PowerStatePoweredOn}, nil)
 	client.Provisioning().DeprovisionReturns(vsphere.DeprovisioningResponse{}, &anxsdkcommon.APIError{StatusCode: http.StatusNotFound})
 
 	p, machine, data := newTestProvider(t, client)
@@ -521,7 +521,7 @@ func TestCleanupDeprovisionFailed(t *testing.T) {
 	setFastPolling(t)
 
 	client := anxsdkfake.NewClient()
-	client.Info().GetReturns(&vsphere.InfoGetResponse{Identifier: testInstanceID, Status: vsphere.PowerStatePoweredOn}, nil)
+	client.Info().GetReturns(vsphere.InfoGetResponse{Identifier: testInstanceID, Status: vsphere.PowerStatePoweredOn}, nil)
 	client.Provisioning().DeprovisionReturns(vsphere.DeprovisioningResponse{Identifier: testTaskID}, nil)
 	client.Provisioning().GetProvisioningProgressReturns(vsphere.ProvisioningProgress{
 		TaskIdentifier: testTaskID,
@@ -579,8 +579,8 @@ func TestCreateInfoGetFailsAfterProvision(t *testing.T) {
 	}, nil)
 	client.Resources().AssignTagReturns(nil)
 	// first Info().Get fails (VM not yet visible), then it succeeds
-	client.Info().GetReturnsOnCall(0, &vsphere.InfoGetResponse{}, errors.New("vm not visible yet"))
-	client.Info().GetReturnsOnCall(1, &vsphere.InfoGetResponse{
+	client.Info().GetReturnsOnCall(0, vsphere.InfoGetResponse{}, errors.New("vm not visible yet"))
+	client.Info().GetReturnsOnCall(1, vsphere.InfoGetResponse{
 		Identifier: testInstanceID,
 		Name:       testMachineName,
 		Status:     vsphere.PowerStatePoweredOn,
@@ -654,7 +654,7 @@ func TestCleanupDeprovisionTimeout(t *testing.T) {
 	setFastPolling(t)
 
 	client := anxsdkfake.NewClient()
-	client.Info().GetReturns(&vsphere.InfoGetResponse{Identifier: testInstanceID, Status: vsphere.PowerStatePoweredOn}, nil)
+	client.Info().GetReturns(vsphere.InfoGetResponse{Identifier: testInstanceID, Status: vsphere.PowerStatePoweredOn}, nil)
 	client.Provisioning().DeprovisionReturns(vsphere.DeprovisioningResponse{Identifier: testTaskID}, nil)
 	client.Provisioning().GetProvisioningProgressReturns(vsphere.ProvisioningProgress{
 		TaskIdentifier: testTaskID,
