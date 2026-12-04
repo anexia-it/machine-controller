@@ -133,6 +133,8 @@ func (p *provider) Create(ctx context.Context, log *zap.SugaredLogger, machine *
 
 	log.Infow("VM provisioned successfully", "machine", machine.Name, "instanceID", instanceID)
 
+	// TODO: maybe check for node readiness here, see if we need to wait for the
+	//  machine to become a ready Kubernetes node before provisioning is done and this method returns
 	info, err := sdkClient.V1().VSphere().Info().Get(ctx, instanceID)
 	if err != nil {
 		return nil, wrapAnexiaError(err, "failed getting machine info")
