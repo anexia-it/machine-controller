@@ -20,186 +20,118 @@ import (
 	"context"
 	"fmt"
 
-	"go.anx.io/go-anxcloud/pkg/api"
-	anxcorev1 "go.anx.io/go-anxcloud/pkg/apis/core/v1"
-	anxvspherev1 "go.anx.io/go-anxcloud/pkg/apis/vsphere/v1"
+	"github.com/anexia/go-anxsdk/v1/vsphere"
 	"go.uber.org/zap"
 
 	anxtypes "k8c.io/machine-controller/sdk/cloudprovider/anexia"
 )
 
-// resolvedDisk contains the resolved values from types.RawDisk.
-type resolvedDisk struct {
-	anxtypes.RawDisk
-
-	PerformanceType string
-}
-
 // resolvedNetwork contains the resolved values from types.RawNetwork.
 type resolvedNetwork struct {
-	anxtypes.RawNetwork
-
 	VlanID string
 
 	// List of prefixes to each reserve an IP address from.
 	//
 	// Legacy compatibility: may contain an empty string as entry to reserve an IP address from the given VLAN instead of a specific prefix.
 	Prefixes []string
+
+	BandwidthLimit int
 }
 
 // resolvedConfig contains the resolved values from types.RawConfig.
 type resolvedConfig struct {
-	anxtypes.RawConfig
-
-	Token      string
 	LocationID string
 	TemplateID string
 
-	Disks    []resolvedDisk
-	Networks []resolvedNetwork
+	Disks               []anxtypes.RawDisk
+	Networks            []resolvedNetwork
+	SSHPublicKeys       []string
+	CPUs                int
+	CPUPerformanceType  string
+	DiskSize            int
+	DiskPerformanceType string
+	Memory              int
+
+	AvailabilityZone string
 }
 
-func (p *provider) resolveTemplateID(ctx context.Context, a api.API, config anxtypes.RawConfig, locationID string) (string, error) {
-	templateName, err := p.configVarResolver.GetStringValue(config.Template)
-	if err != nil {
-		return "", fmt.Errorf("failed to get 'template': %w", err)
-	}
-
-	templateBuild, err := p.configVarResolver.GetStringValue(config.TemplateBuild)
-	if err != nil {
-		return "", fmt.Errorf("failed to get 'templateBuild': %w", err)
-	}
-
-	template, err := anxvspherev1.FindNamedTemplate(ctx, a, templateName, templateBuild, anxcorev1.Location{Identifier: locationID})
+func resolveTemplateID(ctx context.Context, provisioningAPI vsphere.ProvisioningAPI, config anxtypes.RawConfig, locationID string) (string, error) {
+	template, err := provisioningAPI.FindNamedTemplate(ctx, locationID, config.Template, config.TemplateBuild)
 	if err != nil {
 		return "", fmt.Errorf("failed to retrieve named template: %w", err)
 	}
 
-	return template.Identifier, nil
+	return template.ID, nil
 }
 
-func (p *provider) resolveNetworkConfig(log *zap.SugaredLogger, config anxtypes.RawConfig) (*[]resolvedNetwork, error) {
-	legacyVlanIDConfig, _ := config.VlanID.MarshalJSON()
-	if string(legacyVlanIDConfig) != `""` {
-		if len(config.Networks) != 0 {
-			return nil, anxtypes.ErrConfigVlanIDAndNetworks
+func resolveNetworkConfig(log *zap.SugaredLogger, config anxtypes.RawConfig) (*[]resolvedNetwork, error) {
+	// legacy single-VLAN config: keep specs that only set the deprecated
+	// top-level vlanID working by turning it into one network without a prefix
+	if len(config.Networks) == 0 {
+		if config.VlanID != "" {
+			log.Info("Configuration uses the deprecated VlanID attribute, migrate to the Networks array instead.")
+			return &[]resolvedNetwork{{VlanID: config.VlanID, Prefixes: []string{""}}}, nil
 		}
-
-		log.Info("Configuration uses the deprecated VlanID attribute, please migrate to the Networks array instead.")
-
-		vlanID, err := p.configVarResolver.GetStringValue(config.VlanID)
-		if err != nil {
-			return nil, fmt.Errorf("failed to get 'vlanID': %w", err)
-		}
-
-		return &[]resolvedNetwork{
-			{
-				VlanID:   vlanID,
-				Prefixes: []string{""},
-			},
-		}, nil
 	}
 
 	ret := make([]resolvedNetwork, len(config.Networks))
 	for netIndex, net := range config.Networks {
-		vlanID, err := p.configVarResolver.GetStringValue(net.VlanID)
+		bandwidthLimit, err := resolveBandwidthLimitConfig(net)
 		if err != nil {
-			return nil, fmt.Errorf("failed to get 'vlanID' for network %v: %w", netIndex, err)
-		}
-
-		prefixes := make([]string, len(net.PrefixIDs))
-		for prefixIndex, prefix := range net.PrefixIDs {
-			prefixID, err := p.configVarResolver.GetStringValue(prefix)
-			if err != nil {
-				return nil, fmt.Errorf("failed to get 'prefixID' for network %v, prefix %v: %w", netIndex, prefixIndex, err)
-			}
-
-			prefixes[prefixIndex] = prefixID
+			return nil, fmt.Errorf("failed to parse bandwidth limit: %w", err)
 		}
 
 		ret[netIndex] = resolvedNetwork{
-			VlanID:   vlanID,
-			Prefixes: prefixes,
+			VlanID:         net.VlanID,
+			Prefixes:       net.PrefixIDs,
+			BandwidthLimit: bandwidthLimit,
 		}
 	}
 
 	return &ret, nil
 }
 
-func (p *provider) resolveDiskConfig(log *zap.SugaredLogger, config anxtypes.RawConfig) (*[]resolvedDisk, error) {
-	if config.DiskSize != 0 {
-		if len(config.Disks) != 0 {
-			return nil, anxtypes.ErrConfigDiskSizeAndDisks
-		}
-
-		log.Info("Configuration uses the deprecated DiskSize attribute, please migrate to the Disks array instead.")
-
-		config.Disks = []anxtypes.RawDisk{
-			{
-				Size: config.DiskSize,
-			},
-		}
-		config.DiskSize = 0
+func resolveBandwidthLimitConfig(config anxtypes.RawNetwork) (int, error) {
+	switch config.BandwidthLimit {
+	case 0, 100, 1_000, 10_000:
+		return config.BandwidthLimit, nil
+	default:
+		return 0, fmt.Errorf("bandwidthLimit %d invalid, needs to be one of: 0, 100, 1000, 10000", config.BandwidthLimit)
 	}
-
-	ret := make([]resolvedDisk, len(config.Disks))
-
-	for idx, disk := range config.Disks {
-		performanceType, err := p.configVarResolver.GetStringValue(disk.PerformanceType)
-		if err != nil {
-			return nil, fmt.Errorf("failed to get 'performanceType' of disk %v: %w", idx, err)
-		}
-
-		ret[idx] = resolvedDisk{
-			RawDisk:         disk,
-			PerformanceType: performanceType,
-		}
-	}
-
-	return &ret, nil
 }
 
-func (p *provider) resolveConfig(ctx context.Context, log *zap.SugaredLogger, config anxtypes.RawConfig) (*resolvedConfig, error) {
-	var err error
+func resolveConfig(ctx context.Context, log *zap.SugaredLogger, config anxtypes.RawConfig) (*resolvedConfig, error) {
 	ret := resolvedConfig{
-		RawConfig: config,
+		LocationID:          config.LocationID,
+		TemplateID:          config.TemplateID,
+		CPUs:                config.CPUs,
+		CPUPerformanceType:  config.CPUPerformanceType,
+		DiskSize:            config.DiskSize,
+		DiskPerformanceType: config.DiskPerformanceType,
+		Memory:              config.Memory,
+		AvailabilityZone:    config.AvailabilityZone,
+		Disks:               config.Disks,
 	}
 
-	ret.Token, err = p.configVarResolver.GetStringValueOrEnv(config.Token, anxtypes.AnxTokenEnv)
-	if err != nil {
-		return nil, fmt.Errorf("failed to get 'token': %w", err)
+	if ret.DiskPerformanceType == "" {
+		ret.DiskPerformanceType = string(defaultDiskType)
 	}
 
-	ret.LocationID, err = p.configVarResolver.GetStringValue(config.LocationID)
-	if err != nil {
-		return nil, fmt.Errorf("failed to get 'locationID': %w", err)
+	if ret.CPUPerformanceType == "" {
+		ret.CPUPerformanceType = string(defaultCPUPerformanceType)
 	}
 
-	ret.TemplateID, err = p.configVarResolver.GetStringValue(config.TemplateID)
-	if err != nil {
-		return nil, fmt.Errorf("failed to get 'templateID': %w", err)
-	}
-
-	diskConfig, err := p.resolveDiskConfig(log, config)
-	if err != nil {
-		return nil, fmt.Errorf("failed to resolve disk config: %w", err)
-	}
-	ret.Disks = *diskConfig
-
-	networkConfig, err := p.resolveNetworkConfig(log, config)
+	networkConfig, err := resolveNetworkConfig(log, config)
 	if err != nil {
 		return nil, fmt.Errorf("failed to resolve network config: %w", err)
 	}
 	ret.Networks = *networkConfig
 
-	// when "templateID" is not set, we expect "template" to be
+	// when "templateID" is not set, expect "template" to be set and resolve it
 	if ret.TemplateID == "" {
-		a, _, err := getClient(ret.Token, nil)
-		if err != nil {
-			return nil, fmt.Errorf("failed initializing API clients: %w", err)
-		}
+		provisioningClient := getSDKClient(nil).V1().VSphere().Provisioning()
 
-		templateID, err := p.resolveTemplateID(ctx, a, config, ret.LocationID)
+		templateID, err := resolveTemplateID(ctx, provisioningClient, config, ret.LocationID)
 		if err != nil {
 			return nil, fmt.Errorf("failed retrieving template id from named template: %w", err)
 		}

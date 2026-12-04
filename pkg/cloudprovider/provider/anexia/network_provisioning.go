@@ -21,63 +21,35 @@ import (
 	"sync"
 	"time"
 
-	anxclient "go.anx.io/go-anxcloud/pkg/client"
-	anxaddr "go.anx.io/go-anxcloud/pkg/ipam/address"
-	anxvm "go.anx.io/go-anxcloud/pkg/vsphere/provisioning/vm"
+	"github.com/anexia/go-anxsdk/v1/ipam"
+	"github.com/anexia/go-anxsdk/v1/vsphere"
 	"go.uber.org/zap"
 
 	"k8c.io/machine-controller/sdk/apis/cluster/common"
 	anxtypes "k8c.io/machine-controller/sdk/cloudprovider/anexia"
 )
 
-func networkInterfacesForProvisioning(ctx context.Context, log *zap.SugaredLogger, client anxclient.Client) ([]anxvm.Network, error) {
-	reconcileContext := getReconcileContext(ctx)
-
+func networkInterfacesForProvisioning(ctx context.Context, reconcileContext reconcileContext, log *zap.SugaredLogger, addressAPI ipam.AddressAPI) ([]vsphere.ProvisioningRequestNetwork, error) {
 	config := reconcileContext.Config
-	status := reconcileContext.Status
 
-	// make sure we have the status.Networks array allocated to fill it with
-	// data, warning if we already have something but not matching the
-	// configuration.
-	if len(status.Networks) != len(config.Networks) {
-		if len(status.Networks) != 0 {
-			log.Warn("size of status.Networks != config.Networks, this should not happen in normal operation - ignoring existing status")
-		}
-
-		status.Networks = make([]anxtypes.NetworkStatus, len(config.Networks))
-	}
-
-	ret := make([]anxvm.Network, len(config.Networks))
+	ret := make([]vsphere.ProvisioningRequestNetwork, len(config.Networks))
 	for netIndex, network := range config.Networks {
-		networkStatus := &status.Networks[netIndex]
 		addresses := make([]string, len(network.Prefixes))
 
 		for prefixIndex, prefix := range network.Prefixes {
-			// make sure we have the address status array allocated to fill it
-			// with our IP reserve status, warning if we already have something
-			// there but not matching the configuration.
-			if len(networkStatus.Addresses) != len(network.Prefixes) {
-				if len(networkStatus.Addresses) != 0 {
-					log.Warnf("size of status.Networks[%[1]v].Addresses != config.Networks[%[1]v].Prefixes, this should not happen in normal operation - ignoring existing status", netIndex)
-				}
-
-				networkStatus.Addresses = make([]anxtypes.NetworkAddressStatus, len(network.Prefixes))
-			}
-
-			reservedIP, err := getIPAddress(ctx, log, &network, prefix, &networkStatus.Addresses[prefixIndex], client)
+			reservedIP, err := getIPAddress(ctx, reconcileContext, log, &network, prefix, addressAPI)
 			if err != nil {
-				return nil, newError(common.CreateMachineError, "failed to reserve IP: %v", err)
+				return nil, err
 			}
 
 			addresses[prefixIndex] = reservedIP
 		}
 
-		ret[netIndex] = anxvm.Network{
-			VLAN: network.VlanID,
-			IPs:  addresses,
-
-			// the one NIC type supported by the ADC API
-			NICType: anxtypes.VmxNet3NIC,
+		ret[netIndex] = vsphere.ProvisioningRequestNetwork{
+			VLan:           network.VlanID,
+			IPs:            addresses,
+			NicType:        anxtypes.VirtioNIC,
+			BandwidthLimit: network.BandwidthLimit,
 		}
 	}
 
@@ -98,62 +70,37 @@ func networkInterfacesForProvisioning(ctx context.Context, log *zap.SugaredLogge
 // again.. it's not too expensive of a Mutex.
 var _engsup3404mutex sync.Mutex
 
-func getIPAddress(ctx context.Context, log *zap.SugaredLogger, network *resolvedNetwork, prefix string, status *anxtypes.NetworkAddressStatus, client anxclient.Client) (string, error) {
-	reconcileContext := getReconcileContext(ctx)
-
-	// only use IP if it is still unbound
-	if status.ReservedIP != "" && status.IPState == anxtypes.IPStateUnbound && (!status.IPProvisioningExpires.IsZero() && status.IPProvisioningExpires.After(time.Now())) {
-		log.Infow("Re-using already provisioned IP", "ip", status.ReservedIP)
-		return status.ReservedIP, nil
-	}
-
+func getIPAddress(ctx context.Context, reconcileContext reconcileContext, log *zap.SugaredLogger, network *resolvedNetwork, prefix string, addressAPI ipam.AddressAPI) (string, error) {
 	_engsup3404mutex.Lock()
 	defer _engsup3404mutex.Unlock()
 
 	log.Info("Creating a new IP for machine")
-	addrAPI := anxaddr.NewAPI(client)
 	config := reconcileContext.Config
 
-	res, err := addrAPI.ReserveRandom(ctx, anxaddr.ReserveRandom{
-		LocationID:        config.LocationID,
-		VlanID:            network.VlanID,
-		PrefixID:          prefix,
-		ReservationPeriod: uint(anxtypes.IPProvisioningExpires / time.Second),
-		Count:             1,
+	var prefixIdentifier *string
+	if prefix != "" {
+		prefixIdentifier = new(prefix)
+	}
+
+	res, err := addressAPI.ReserveRandom(ctx, ipam.AddressReserveRandomRequest{
+		LocationIdentifier: config.LocationID,
+		VlanIdentifier:     network.VlanID,
+		PrefixIdentifier:   prefixIdentifier,
+		ReservationPeriod:  new(int(anxtypes.IPProvisioningExpires / time.Second)),
+		Count:              1,
 	})
 	if err != nil {
-		return "", newError(common.InvalidConfigurationMachineError, "failed to reserve an ip address: %v", err)
+		return "", wrapRequestError(err, "failed to reserve an ip address")
 	}
 
 	if len(res.Data) < 1 {
 		return "", newError(common.InsufficientResourcesMachineError, "no ip address is available for this machine")
 	}
 
-	ip := res.Data[0].Address
-	status.ReservedIP = ip
-	status.IPState = anxtypes.IPStateUnbound
-	status.IPProvisioningExpires = time.Now().Add(anxtypes.IPProvisioningExpires)
+	ip := res.Data[0].Text
+	identifier := res.Data[0].Identifier
+
+	log.Infow("Successfully created IP", "ip", ip, "ip_identifier", identifier)
 
 	return ip, nil
-}
-
-func networkReservedAddresses(status *anxtypes.ProviderStatus) []string {
-	ret := make([]string, 0)
-	for _, network := range status.Networks {
-		for _, address := range network.Addresses {
-			if address.ReservedIP != "" && address.IPState == anxtypes.IPStateBound {
-				ret = append(ret, address.ReservedIP)
-			}
-		}
-	}
-
-	return ret
-}
-
-func networkStatusMarkIPsBound(status *anxtypes.ProviderStatus) {
-	for network := range status.Networks {
-		for addr := range status.Networks[network].Addresses {
-			status.Networks[network].Addresses[addr].IPState = anxtypes.IPStateBound
-		}
-	}
 }

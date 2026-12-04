@@ -17,7 +17,6 @@ limitations under the License.
 package anexia
 
 import (
-	"errors"
 	"time"
 
 	"k8c.io/machine-controller/sdk/jsonutil"
@@ -29,88 +28,104 @@ import (
 const (
 	AnxTokenEnv = "ANEXIA_TOKEN"
 
-	CreateRequestTimeout = 15 * time.Minute
-	GetRequestTimeout    = 1 * time.Minute
 	DeleteRequestTimeout = 1 * time.Minute
 
-	IPStateBound          = "Bound"
-	IPStateUnbound        = "Unbound"
-	IPProvisioningExpires = 1800 * time.Second
+	IPProvisioningExpires = 5 * time.Minute
 
-	VmxNet3NIC       = "vmxnet3"
-	MachinePoweredOn = "poweredOn"
-)
-
-var (
-	// ErrConfigDiskSizeAndDisks is returned when the config has both DiskSize and Disks set, which is unsupported.
-	ErrConfigDiskSizeAndDisks = errors.New("both the deprecated DiskSize and new Disks attribute are set")
-
-	// ErrConfigVlanIDAndNetworks is returned when the config has both VlanID and Networks set, which is unsupported.
-	ErrConfigVlanIDAndNetworks = errors.New("both the deprecated VlanID and new Networks attribute are set")
+	VirtioNIC = "virtio"
 )
 
 // RawDisk specifies a single disk, with some values maybe being fetched from secrets.
 type RawDisk struct {
-	Size            int                            `json:"size"`
-	PerformanceType providerconfig.ConfigVarString `json:"performanceType"`
+	// Size (in Gibibyte) specifies the size of the disk.
+	Size int `json:"size"`
+	// PerformanceType specifies the performance of the disk.
+	PerformanceType string `json:"performanceType"`
+	// Name as human-readable identifier for the disk
+	Name string `json:"name"`
+	// Identifier of the disk to maintain engine sync
+	Identifier string `json:"identifier,omitempty"`
 }
 
 // RawNetwork specifies a single network interface.
 type RawNetwork struct {
 	// Identifier of the VLAN to attach this network interface to.
-	VlanID providerconfig.ConfigVarString `json:"vlan"`
+	VlanID string `json:"vlan"`
 
 	// IDs of prefixes to reserve IP addresses from for each Machine on network interface.
 	//
 	// Empty list means that no IPs will be reserved, but the interface will still be added.
-	PrefixIDs []providerconfig.ConfigVarString `json:"prefixes"`
+	PrefixIDs []string `json:"prefixes"`
+
+	// Bandwidth limit in MBit/s on the network interface. Allowed values are: 100, 1000, 10000.
+	//
+	// If unset, the default value from the Anexia Engine is used, which is usually 1000.
+	BandwidthLimit int `json:"bandwidthLimit,omitempty"`
+
+	// Identifier of the Network to maintain engine sync
+	Identifier string `json:"identifier,omitempty"`
 }
 
 // RawConfig contains all the configuration values for VMs to create, with some values maybe being fetched from secrets.
 type RawConfig struct {
-	Token      providerconfig.ConfigVarString `json:"token,omitempty"`
-	LocationID providerconfig.ConfigVarString `json:"locationID"`
+	// Deprecated, no longer works to specify Token here.
+	// Use the environment variable AnxTokenEnv instead.
+	Token string `json:"token"`
 
-	TemplateID    providerconfig.ConfigVarString `json:"templateID"`
-	Template      providerconfig.ConfigVarString `json:"template"`
-	TemplateBuild providerconfig.ConfigVarString `json:"templateBuild"`
+	// LocationID specifies the datacenter location.
+	LocationID string `json:"locationID"`
 
-	CPUs               int    `json:"cpus"`
+	// TemplateID specifies the template exactly, however most cases should use Template and TemplateBuild instead.
+	TemplateID string `json:"templateID"`
+	// Template specifies the template name.
+	Template string `json:"template"`
+	// TemplateBuild specifies the template build.
+	TemplateBuild string `json:"templateBuild"`
+
+	// CPUs specify the number of CPUs of the machine
+	CPUs int `json:"cpus"`
+	// CPUPerformanceType specifies the performance of the used CPU.
 	CPUPerformanceType string `json:"cpuPerformanceType"`
-	Memory             int    `json:"memory"`
+	// Memory (in Mebibyte) specifies the main memory size.
+	Memory int `json:"memory"`
 
-	// Deprecated, use Disks instead.
+	// DiskSize (in Gibibytes) for the main disk.
 	DiskSize int `json:"diskSize"`
+	// DiskPerformanceType specifies the performance of the main disk.
+	DiskPerformanceType string `json:"diskPerformanceType"`
 
+	// Disks specifies the additional disks.
 	Disks []RawDisk `json:"disks"`
 
 	// Deprecated, use Networks instead.
-	VlanID providerconfig.ConfigVarString `json:"vlanID"`
+	// Is kept for backwards-compatibility.
+	VlanID string `json:"vlanID"`
 
 	// Configuration of the network interfaces. At least one entry with at
 	// least one Prefix is required.
 	Networks []RawNetwork `json:"networks"`
-}
 
-type NetworkAddressStatus struct {
-	ReservedIP            string    `json:"reservedIP"`
-	IPState               string    `json:"ipState"`
-	IPProvisioningExpires time.Time `json:"ipProvisioningExpires"`
-}
-
-type NetworkStatus struct {
-	// each entry belongs to a config.Networks.Prefix entry at the same index
-	Addresses []NetworkAddressStatus `json:"addresses"`
+	// AvailabilityZone specifies the zone where the machine should be deployed.
+	AvailabilityZone string `json:"availability_zone,omitempty"`
 }
 
 type ProviderStatus struct {
-	InstanceID       string             `json:"instanceID"`
-	ProvisioningID   string             `json:"provisioningID"`
-	DeprovisioningID string             `json:"deprovisioningID"`
-	Conditions       []metav1.Condition `json:"conditions,omitempty"`
+	// InstanceID is the identifier of the machine in the Engine
+	InstanceID string `json:"instanceID"`
 
-	// each entry belongs to the config.Networks entry at the same index
-	Networks []NetworkStatus `json:"networkStatus,omitempty"`
+	// EngineTagged records whether the engine tags were successfully applied. get() reads it to avoid
+	// re-tagging on every reconcile: a missing or false value simply means the
+	// idempotent tags are applied again.
+	EngineTagged bool `json:"engineTagged,omitempty"`
+
+	// The following fields are written for debugging purposes only and must
+	// never be read to drive any logic.
+	ProvisioningID   string `json:"provisioningID"`
+	DeprovisioningID string `json:"deprovisioningID"`
+
+	ProvisioningStart   *metav1.Time `json:"provisioningStart,omitempty"`
+	ProvisioningDone    *metav1.Time `json:"provisioningDone,omitempty"`
+	DeprovisioningStart *metav1.Time `json:"deprovisioningStart,omitempty"`
 }
 
 func GetConfig(pconfig providerconfig.Config) (*RawConfig, error) {

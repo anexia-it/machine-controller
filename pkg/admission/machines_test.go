@@ -209,7 +209,7 @@ func TestValidatePublicKeys(t *testing.T) {
 		{
 			name: "valid keys",
 			keys: []string{
-				//RSA
+				// RSA
 				validRSA1024Key,
 				validRSA2048Key,
 				validRSA4096Key,
