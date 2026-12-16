@@ -59,7 +59,7 @@ type RawNetwork struct {
 
 	// Bandwidth limit in MBit/s on the network interface. Allowed values are: 100, 1000, 10000.
 	//
-	// If unset, the default value from the Anexia Engine is used, which is usually 1000.
+	// If unset, defaults to 1000.
 	BandwidthLimit int `json:"bandwidthLimit,omitempty"`
 
 	// Identifier of the Network to maintain engine sync

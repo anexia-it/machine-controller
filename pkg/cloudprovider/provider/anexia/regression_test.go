@@ -371,7 +371,7 @@ func TestRegressionProviderSpec(t *testing.T) {
   "diskPerformanceType": "ENT6",
   "disks": [{"size": 100, "performanceType": "ENT6"}],
   "networks": [
-    {"vlan": "17825213", "prefixes": ["0987654"], "bandwidthLimit": 1000}
+    {"vlan": "17825213", "prefixes": ["0987654"], "bandwidthLimit": 10000}
   ]
 }`
 		config, err := parse(t, raw)
@@ -379,6 +379,25 @@ func TestRegressionProviderSpec(t *testing.T) {
 		testhelper.AssertEquals(t, 1, len(config.Networks))
 		testhelper.AssertEquals(t, "17825213", config.Networks[0].VlanID)
 		testhelper.AssertDeepEquals(t, []string{"0987654"}, config.Networks[0].PrefixIDs)
+		testhelper.AssertDeepEquals(t, 10000, config.Networks[0].BandwidthLimit)
+	})
+
+	t.Run("networks array without bandwidthLimit defaults to 1000", func(t *testing.T) {
+		raw := `{
+  "locationID": "loc",
+  "templateID": "tpl",
+  "cpus": 4,
+  "memory": 8192,
+  "diskSize": 50,
+  "networks": [{"vlan": "17825213", "prefixes": ["0987654"]}]
+}`
+		config, err := parse(t, raw)
+		testhelper.AssertNoErr(t, err)
+
+		networks, err := resolveNetworkConfig(zap.NewNop().Sugar(), *config)
+		testhelper.AssertNoErr(t, err)
+		testhelper.AssertEquals(t, 1, len(*networks))
+		testhelper.AssertEquals(t, defaultBandwidthLimit, (*networks)[0].BandwidthLimit)
 	})
 
 	t.Run("previous spec with deprecated top-level vlanID", func(t *testing.T) {
@@ -401,6 +420,7 @@ func TestRegressionProviderSpec(t *testing.T) {
 		testhelper.AssertEquals(t, 1, len(*networks))
 		testhelper.AssertEquals(t, "legacy-vlan", (*networks)[0].VlanID)
 		testhelper.AssertDeepEquals(t, []string{""}, (*networks)[0].Prefixes)
+		testhelper.AssertEquals(t, defaultBandwidthLimit, (*networks)[0].BandwidthLimit)
 	})
 
 	t.Run("previous spec with deprecated token is accepted", func(t *testing.T) {

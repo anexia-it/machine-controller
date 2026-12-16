@@ -203,7 +203,7 @@ func TestAnexiaProvider(t *testing.T) {
 					{
 						VlanID:         "17825213",
 						Prefixes:       []string{testPrefixID},
-						BandwidthLimit: 0,
+						BandwidthLimit: defaultBandwidthLimit,
 					},
 				},
 			},

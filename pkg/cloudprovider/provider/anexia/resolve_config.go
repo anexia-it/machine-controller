@@ -26,6 +26,11 @@ import (
 	anxtypes "k8c.io/machine-controller/sdk/cloudprovider/anexia"
 )
 
+// defaultBandwidthLimit is used when no bandwidth limit is configured. The
+// Anexia Engine only accepts 100, 1000 or 10000, so an unset value (0) must be
+// replaced with a concrete default before provisioning.
+const defaultBandwidthLimit = 1000
+
 // resolvedNetwork contains the resolved values from types.RawNetwork.
 type resolvedNetwork struct {
 	VlanID string
@@ -70,7 +75,7 @@ func resolveNetworkConfig(log *zap.SugaredLogger, config anxtypes.RawConfig) (*[
 	if len(config.Networks) == 0 {
 		if config.VlanID != "" {
 			log.Info("Configuration uses the deprecated VlanID attribute, migrate to the Networks array instead.")
-			return &[]resolvedNetwork{{VlanID: config.VlanID, Prefixes: []string{""}}}, nil
+			return &[]resolvedNetwork{{VlanID: config.VlanID, Prefixes: []string{""}, BandwidthLimit: defaultBandwidthLimit}}, nil
 		}
 	}
 
@@ -93,10 +98,12 @@ func resolveNetworkConfig(log *zap.SugaredLogger, config anxtypes.RawConfig) (*[
 
 func resolveBandwidthLimitConfig(config anxtypes.RawNetwork) (int, error) {
 	switch config.BandwidthLimit {
-	case 0, 100, 1_000, 10_000:
+	case 0:
+		return defaultBandwidthLimit, nil
+	case 100, 1_000, 10_000:
 		return config.BandwidthLimit, nil
 	default:
-		return 0, fmt.Errorf("bandwidthLimit %d invalid, needs to be one of: 0, 100, 1000, 10000", config.BandwidthLimit)
+		return 0, fmt.Errorf("bandwidthLimit %d invalid, needs to be one of: 100, 1000, 10000", config.BandwidthLimit)
 	}
 }
 
