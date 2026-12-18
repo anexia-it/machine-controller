@@ -96,7 +96,7 @@ func (p *provider) Create(ctx context.Context, log *zap.SugaredLogger, machine *
 		Machine:        machine,
 	}
 
-	sdkClient := getSDKClient(&machine.Name)
+	sdkClient := getSDKClient()
 
 	// A VM with this hostname may already exist (e.g. an interrupted previous
 	// provisioning attempt left it behind) - get() finds it by instance ID or
@@ -427,7 +427,7 @@ func (p *provider) Get(ctx context.Context, log *zap.SugaredLogger, machine *clu
 // persisted back into the status so later lookups can use it directly. It also
 // (re-)applies the engine tags while the machine is not yet marked VMTagged.
 func (p *provider) get(ctx context.Context, log *zap.SugaredLogger, machine *clusterv1alpha1.Machine, data *cloudprovidertypes.ProviderData) (*anexiaInstance, error) {
-	sdkClient := getSDKClient(&machine.Name)
+	sdkClient := getSDKClient()
 
 	status := getProviderStatus(log, machine)
 
@@ -546,7 +546,7 @@ func (p *provider) Cleanup(ctx context.Context, log *zap.SugaredLogger, machine 
 	deleteCtx, cancel := context.WithTimeout(ctx, anxtypes.DeleteRequestTimeout)
 	defer cancel()
 
-	provisioningClient := getSDKClient(&machine.Name).V1().VSphere().Provisioning()
+	provisioningClient := getSDKClient().V1().VSphere().Provisioning()
 	response, err := provisioningClient.Deprovision(deleteCtx, inst.ID(), false)
 	if err != nil {
 		// The VM is already gone, so we are done.

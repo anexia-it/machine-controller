@@ -17,7 +17,6 @@ limitations under the License.
 package anexia
 
 import (
-	"fmt"
 	"os"
 	"time"
 
@@ -31,17 +30,14 @@ import (
 // point the provider at a fake client; production code never reassigns it.
 var getSDKClient = newSDKClient
 
-// newSDKClient creates a new go-anxsdk client, reading the API token from the ANEXIA_TOKEN
-// env var and reusing the same timeout/log-prefix behavior as the legacy client construction.
-func newSDKClient(machineName *string) anxsdk.ClientAPI {
-	logPrefix := "[Anexia API]"
-	if machineName != nil {
-		logPrefix = fmt.Sprintf("[Anexia API for Machine %q]", *machineName)
-	}
+// httpClientTimeout specifies the timeout of each http request against the Anexia Engine.
+const httpClientTimeout = 3 * time.Minute
 
+// newSDKClient creates a new go-anxsdk client, reading the API token from the ANEXIA_TOKEN
+func newSDKClient() anxsdk.ClientAPI {
 	httpClient := cloudproviderutil.HTTPClientConfig{
-		Timeout:   120 * time.Second,
-		LogPrefix: logPrefix,
+		Timeout:   httpClientTimeout,
+		LogPrefix: "[Anexia API]",
 	}.New()
 
 	return anxsdk.NewClient(

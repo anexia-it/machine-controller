@@ -136,7 +136,7 @@ func resolveConfig(ctx context.Context, log *zap.SugaredLogger, config anxtypes.
 
 	// when "templateID" is not set, expect "template" to be set and resolve it
 	if ret.TemplateID == "" {
-		provisioningClient := getSDKClient(nil).V1().VSphere().Provisioning()
+		provisioningClient := getSDKClient().V1().VSphere().Provisioning()
 
 		templateID, err := resolveTemplateID(ctx, provisioningClient, config, ret.LocationID)
 		if err != nil {

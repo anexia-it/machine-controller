@@ -193,7 +193,7 @@ func newTestProvider(t *testing.T, client *anxsdkfake.Client) (*provider, *clust
 	t.Helper()
 
 	original := getSDKClient
-	getSDKClient = func(*string) anxsdk.ClientAPI { return client }
+	getSDKClient = func() anxsdk.ClientAPI { return client }
 	t.Cleanup(func() { getSDKClient = original })
 
 	if err := clusterv1alpha1.SchemeBuilder.AddToScheme(scheme.Scheme); err != nil {
